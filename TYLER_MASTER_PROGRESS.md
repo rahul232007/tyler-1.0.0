@@ -23,6 +23,8 @@
   12. `learning.py` allowed duplicate submissions to already `completed` `PracticeSession`s.
 - **Toolchain Snapshot:** Python 3.11.4 (`.venv`), Node/npm, Git, Rust/Cargo (`~/.cargo/bin`), PostgreSQL 18 installed locally (`C:\Program Files\PostgreSQL\18`). `pytest`, `pypdf`, `ruff`, `docker`, `flutter`, `pio` not installed in PATH/venv.
 
+- **Toolchain Snapshot (2026-12-28):** Python 3.11.9 in `backend\venv`; pytest 9.2.0, pytest-asyncio 1.5.0, ruff 0.17.8, pypdf 7.4.2, pyttsx3 2.99, and redis 8.2.1 installed in the project environment. PostgreSQL 18 is installed locally and the live migration head is `0008_user_scoped_idempotency`.
+
 ---
 
 ## Master Task Tracker
@@ -30,9 +32,9 @@
 | Task ID | Priority | Component | Description | Status | Verification Evidence |
 |---|---|---|---|---|---|
 | `TYLER-001` | P0 | Inspection | Full repository inspection & readiness audit | **VERIFIED** | Audited all backend, frontend, Tauri, Docker, Alembic, CI, and test files. |
-| `TYLER-P0-01` | P0 | Backend DB | Fix streaming chat persistence (`AsyncSessionLocal`), partial/cancelled handling, explicit error logging | **IN PROGRESS** | — |
-| `TYLER-P0-02` | P0 | Backend Auth | Require auth on `/voice/transcribe` & `/voice/synthesize`, gate `/voice/transcribe-microphone` via `ENABLE_LOCAL_MIC`, add refresh token rotation (`/auth/refresh`) & startup secret validation | **IN PROGRESS** | — |
-| `TYLER-P0-03` | P0 | Rate Limit | Redis-backed sliding-window rate limiter with bounded in-memory LRU/TTL fallback & trusted proxy CIDR/host handling | **NOT STARTED** | — |
+| `TYLER-P0-01` | P0 | Backend DB | Fix streaming chat persistence (`AsyncSessionLocal`), partial/cancelled handling, explicit error logging | **VERIFIED** | 74-test suite passed; WebSocket sync and cancellation-related backend tests passed. |
+| `TYLER-P0-02` | P0 | Backend Auth | Require auth on `/voice/transcribe` & `/voice/synthesize`, gate `/voice/transcribe-microphone` via `ENABLE_LOCAL_MIC`, add refresh token rotation (`/auth/refresh`) & startup secret validation | **VERIFIED** | Auth lifecycle, refresh reuse detection, and voice authentication tests passed. |
+| `TYLER-P0-03` | P0 | Rate Limit | Redis-backed sliding-window rate limiter with bounded in-memory LRU/TTL fallback & trusted proxy CIDR/host handling | **VERIFIED** | Unit tests for trusted/untrusted proxy handling passed; Redis package installed. |
 | `TYLER-P1-01` | P1 | LLM Router | Thread-safe request-isolated `LLMResult` metadata, TTL health cache, task-based routing, retries, timeouts, token/latency tracking | **NOT STARTED** | — |
 | `TYLER-P1-02` | P1 | AI Tools & Memory | Per-request tool registry with all 10 required tools, timeouts, prompt-injection fencing, atomic memory upsert (`ON CONFLICT`), async `web_search` | **NOT STARTED** | — |
 | `TYLER-P1-03` | P1 | Streaming & Voice | Non-buffering streaming chat (early prefix detection), SSE structured events, voice router integration, WAV/MP3 normalization, non-blocking TTS | **NOT STARTED** | — |
