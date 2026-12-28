@@ -30,7 +30,7 @@ from app.core.config import get_settings
 from app.core.prompts import build_system_prompt, sanitize_untrusted_context
 from app.db.session import AsyncSessionLocal
 from app.models import Conversation, Document, LearningTopic, Message
-from app.services.document_service import summarize_for_context
+from app.services.document_service import rank_document_chunks
 from app.services.llm import LLMCallContext, get_llm_service
 from app.services.memory_service import (
     extract_memories_from_conversation,
@@ -73,6 +73,9 @@ class ChatRequest(BaseModel):
     use_tools: bool = True
     provider_override: str | None = None
     idempotency_key: str | None = Field(default=None, min_length=8, max_length=128)
+    rag_enabled: bool = False
+    rag_limit: int = Field(default=3, ge=1, le=10)
+    iot_compact: bool = False
 
 
 class ChatResponse(BaseModel):
@@ -82,6 +85,8 @@ class ChatResponse(BaseModel):
     model_used: str | None = None
     fallback_used: bool = False
     tools_used: list[str] = Field(default_factory=list)
+    iot_compact: bool = False
+    rag_chunks: int = 0
 
 
 # ─────────────────────────────────────────────
@@ -228,6 +233,7 @@ async def _handle_tool_calling(
     tool_registry: ToolRegistry | None = None,
     provider_override: str | None = None,
     llm_context: LLMCallContext | None = None,
+    max_tokens: int | None = None,
 ) -> tuple[str, list[str]]:
     """Execute a single tool call if requested and generate final response."""
     followup_prompt, tools_used = await _build_tool_followup(
@@ -240,6 +246,8 @@ async def _handle_tool_calling(
                 kwargs["provider_override"] = provider_override
             if llm_context is not None:
                 kwargs["context"] = llm_context
+            if max_tokens is not None:
+                kwargs["max_tokens"] = max_tokens
             current_response = await llm.generate(**kwargs)
         except RuntimeError as exc:
             logger.warning("Tool follow-up generation failed (%s)", type(exc).__name__)
@@ -259,6 +267,7 @@ async def _stream_chat_response(
     provider_override: str | None = None,
     llm_context: LLMCallContext | None = None,
     tools_used_out: list[str] | None = None,
+    max_tokens: int | None = None,
 ):
     """
     Stream tokens immediately for normal replies.
@@ -272,6 +281,8 @@ async def _stream_chat_response(
         stream_kwargs["provider_override"] = provider_override
     if llm_context is not None:
         stream_kwargs["context"] = llm_context
+    if max_tokens is not None:
+        stream_kwargs["max_tokens"] = max_tokens
 
     if not use_tools:
         async for token in llm.stream(**stream_kwargs):
@@ -474,6 +485,12 @@ async def chat(
                 tools_used=[],
             )
 
+    is_iot = (
+        request.iot_compact
+        or getattr(http_request.state, "auth_device_id", None) is not None
+    )
+    max_output_tokens = 120 if is_iot else None
+
     prefs = current_user.preferences or {}
     memory_enabled = bool(prefs.get("memory_enabled", True))
     web_search_enabled = bool(prefs.get("web_search_enabled", True))
@@ -506,17 +523,52 @@ async def chat(
         await session.flush()
         await session.refresh(conversation)
 
-    # Step 2: Document context injection (prompt-injection fenced)
+    # Step 2: Fast local RAG context injection (prompt-injection fenced)
     doc_context = ""
-    if request.document_id:
-        doc = await session.scalar(
-            select(Document).where(
-                Document.id == request.document_id, Document.user_id == current_user.id
+    rag_chunk_count = 0
+    if request.rag_enabled or request.document_id:
+        if request.document_id:
+            docs = list(
+                await session.scalars(
+                    select(Document).where(
+                        Document.id == request.document_id,
+                        Document.user_id == current_user.id,
+                    )
+                )
             )
+        else:
+            docs = list(
+                await session.scalars(
+                    select(Document)
+                    .where(Document.user_id == current_user.id)
+                    .order_by(Document.created_at.desc())
+                    .limit(25)
+                )
+            )
+        rag_documents = [
+            (doc.id, doc.filename, doc.extracted_text or "")
+            for doc in docs
+            if doc.extracted_text
+        ]
+        rag_limit = 2 if is_iot else request.rag_limit
+        rag_chunks = rank_document_chunks(
+            user_msg,
+            rag_documents,
+            limit=rag_limit,
+            chunk_chars=650 if is_iot else 900,
         )
-        if doc and doc.extracted_text:
-            doc_summary = summarize_for_context(doc.extracted_text, 3000)
-            doc_context = sanitize_untrusted_context(f"document:{doc.filename}", doc_summary, 3200)
+        if rag_chunks:
+            rag_chunk_count = len(rag_chunks)
+            rag_text = "\n\n".join(
+                f"[document:{chunk.filename} chunk:{chunk.chunk_index + 1} score:{chunk.score:.3f}] "
+                f"{chunk.text}"
+                for chunk in rag_chunks
+            )
+            doc_context = sanitize_untrusted_context(
+                "local_rag",
+                rag_text,
+                900 if is_iot else 3200,
+            )
 
     # Step 3: Semantic memory retrieval (if enabled in user preferences)
     formatted_memories: list[dict] = []
@@ -525,7 +577,7 @@ async def chat(
             session=session,
             user_id=current_user.id,
             query_text=user_msg,
-            limit=5,
+            limit=2 if is_iot else 5,
             include_sensitive=False,
         )
         formatted_memories = format_memories_for_context(relevant_mems)
@@ -551,7 +603,8 @@ async def chat(
     )
 
     # Step 5: System prompt construction
-    tools_desc = req_tools.get_description() if request.use_tools else ""
+    effective_use_tools = request.use_tools and not is_iot
+    tools_desc = req_tools.get_description() if effective_use_tools else ""
     system_prompt = build_system_prompt(
         user_name=current_user.display_name,
         preferences=prefs,
@@ -618,11 +671,12 @@ async def chat(
                         llm,
                         prompt_text,
                         system_prompt,
-                        request.use_tools,
+                        effective_use_tools,
                         tool_registry=req_tools,
                         provider_override=provider_override,
                         llm_context=llm_ctx,
                         tools_used_out=tools_used,
+                        max_tokens=max_output_tokens,
                     ):
                         if t_first_token is None:
                             t_first_token = time.time()
@@ -673,7 +727,9 @@ async def chat(
 
             headers = {
                 "X-Conversation-Id": str(conv_id),
-                "Access-Control-Expose-Headers": "X-Conversation-Id",
+                "X-IoT-Compact": "true" if is_iot else "false",
+                "X-RAG-Chunks": str(rag_chunk_count),
+                "Access-Control-Expose-Headers": "X-Conversation-Id, X-IoT-Compact, X-RAG-Chunks",
             }
             media_type = "text/event-stream" if request.sse else "text/plain"
             return StreamingResponse(
@@ -686,8 +742,9 @@ async def chat(
             system=system_prompt,
             provider_override=provider_override,
             context=llm_ctx,
+            max_tokens=max_output_tokens,
         )
-        if request.use_tools:
+        if effective_use_tools:
             final_response, tools_used = await _handle_tool_calling(
                 raw_response,
                 prompt_text,
@@ -696,6 +753,7 @@ async def chat(
                 tool_registry=req_tools,
                 provider_override=provider_override,
                 llm_context=llm_ctx,
+                max_tokens=max_output_tokens,
             )
         else:
             final_response, tools_used = raw_response, []
@@ -739,6 +797,8 @@ async def chat(
             model_used=model_used,
             fallback_used=fallback_used,
             tools_used=tools_used,
+            iot_compact=is_iot,
+            rag_chunks=rag_chunk_count,
         )
 
     except RuntimeError as e:

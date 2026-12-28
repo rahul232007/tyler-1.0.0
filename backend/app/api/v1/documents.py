@@ -20,7 +20,11 @@ from app.schemas.document import (
     DocumentDetailRead,
     DocumentRead,
 )
-from app.services.document_service import extract_text_from_bytes, validate_document
+from app.services.document_service import (
+    extract_text_from_bytes,
+    rank_document_chunks,
+    validate_document,
+)
 
 logger = logging.getLogger(__name__)
 settings = get_settings()
@@ -93,6 +97,47 @@ async def list_documents(
     )
     result = await session.scalars(stmt)
     return list(result)
+
+
+@router.get("/search")
+async def search_documents(
+    q: str = Query(min_length=1, max_length=500),
+    limit: int = Query(default=3, ge=1, le=10),
+    current_user: CurrentUser = None,
+    session: DatabaseSession = None,
+) -> dict:
+    """Fast local RAG search across the user's uploaded documents."""
+    docs = list(
+        await session.scalars(
+            select(Document)
+            .where(Document.user_id == current_user.id)
+            .order_by(Document.created_at.desc())
+            .limit(25)
+        )
+    )
+    chunks = rank_document_chunks(
+        q,
+        [
+            (doc.id, doc.filename, doc.extracted_text or "")
+            for doc in docs
+            if doc.extracted_text
+        ],
+        limit=limit,
+    )
+    return {
+        "query": q,
+        "count": len(chunks),
+        "chunks": [
+            {
+                "document_id": str(chunk.document_id),
+                "filename": chunk.filename,
+                "chunk_index": chunk.chunk_index,
+                "text": chunk.text,
+                "score": chunk.score,
+            }
+            for chunk in chunks
+        ],
+    }
 
 
 @router.get("/{document_id}", response_model=DocumentDetailRead)

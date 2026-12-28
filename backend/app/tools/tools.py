@@ -7,7 +7,7 @@ import json
 import logging
 import math
 import operator
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Any
 from uuid import UUID
 
@@ -105,6 +105,7 @@ class MemoryCreateTool(BaseTool):
             return self._err("Memory creation requires an authenticated session.")
         from pydantic import ValidationError
         from sqlalchemy import select
+
         from app.models import PersonalMemory
         from app.schemas.memory import MemoryCreate
         from app.services.memory_service import compute_embedding, encode_memory_value
@@ -121,16 +122,6 @@ class MemoryCreateTool(BaseTool):
         except ValidationError as exc:
             return self._err(f"Invalid memory payload: {exc.errors()[0].get('msg', 'invalid')}")
 
-        existing = await self._session.scalar(
-            select(PersonalMemory.id).where(
-                PersonalMemory.user_id == self._user_id,
-                PersonalMemory.category == validated.category,
-                PersonalMemory.memory_key == validated.memory_key,
-            )
-        )
-        if existing is not None:
-            return self._err("A memory with this category and key already exists.")
-
         stored_val, encrypted_val = encode_memory_value(
             validated.value, validated.is_sensitive
         )
@@ -139,24 +130,70 @@ class MemoryCreateTool(BaseTool):
             mem_text = f"{validated.memory_key} {json.dumps(validated.value)}"
             embedding = {"vector": compute_embedding(mem_text), "model": "tfidf"}
 
-        mem = PersonalMemory(
-            user_id=self._user_id,
-            category=validated.category,
-            memory_key=validated.memory_key,
-            value=stored_val,
-            is_sensitive=validated.is_sensitive,
-            source=validated.source,
-            importance=0.6,
-            encrypted_value=encrypted_val,
-            embedding=embedding,
-        )
-        self._session.add(mem)
-        await self._session.flush()
+        bind = self._session.get_bind()
+        dialect_name = bind.dialect.name if bind is not None else "postgresql"
+        if dialect_name == "postgresql":
+            import uuid
+
+            from sqlalchemy.dialects.postgresql import insert as pg_insert
+
+            stmt = pg_insert(PersonalMemory).values(
+                id=uuid.uuid4(),
+                user_id=self._user_id,
+                category=validated.category,
+                memory_key=validated.memory_key,
+                value=stored_val,
+                is_sensitive=validated.is_sensitive,
+                source=validated.source,
+                importance=0.6,
+                encrypted_value=encrypted_val,
+                embedding=embedding,
+            ).on_conflict_do_nothing(constraint="uq_personal_memories_key")
+            result = await self._session.execute(stmt)
+            await self._session.flush()
+            if not result.rowcount:
+                return self._err(
+                    "A memory with this category and key already exists."
+                )
+            created_id = await self._session.scalar(
+                select(PersonalMemory.id).where(
+                    PersonalMemory.user_id == self._user_id,
+                    PersonalMemory.category == validated.category,
+                    PersonalMemory.memory_key == validated.memory_key,
+                )
+            )
+        else:
+            existing = await self._session.scalar(
+                select(PersonalMemory.id).where(
+                    PersonalMemory.user_id == self._user_id,
+                    PersonalMemory.category == validated.category,
+                    PersonalMemory.memory_key == validated.memory_key,
+                )
+            )
+            if existing is not None:
+                return self._err(
+                    "A memory with this category and key already exists."
+                )
+            mem = PersonalMemory(
+                user_id=self._user_id,
+                category=validated.category,
+                memory_key=validated.memory_key,
+                value=stored_val,
+                is_sensitive=validated.is_sensitive,
+                source=validated.source,
+                importance=0.6,
+                encrypted_value=encrypted_val,
+                embedding=embedding,
+            )
+            self._session.add(mem)
+            await self._session.flush()
+            created_id = mem.id
+
         return self._ok(
             {
-                "id": str(mem.id),
-                "category": mem.category,
-                "memory_key": mem.memory_key,
+                "id": str(created_id),
+                "category": validated.category,
+                "memory_key": validated.memory_key,
                 "created": True,
             }
         )
@@ -183,7 +220,9 @@ class MemoryUpdateTool(BaseTool):
     ) -> ToolResult:
         if not self._session or not self._user_id:
             return self._err("Memory update requires an authenticated session.")
+        from pydantic import ValidationError
         from sqlalchemy import select
+
         from app.models import PersonalMemory
         from app.schemas.memory import MemoryUpdate
         from app.services.memory_service import compute_embedding, encode_memory_value
@@ -201,7 +240,7 @@ class MemoryUpdateTool(BaseTool):
         normalized_val = {"note": value} if isinstance(value, str) else value
         try:
             validated = MemoryUpdate(value=normalized_val, is_sensitive=is_sensitive)
-        except Exception as exc:
+        except ValidationError as exc:
             return self._err(f"Invalid update payload: {exc}")
 
         new_is_sensitive = (
@@ -250,6 +289,7 @@ class MemoryDeleteTool(BaseTool):
         if not category.strip() or not memory_key.strip():
             return self._err("category and memory_key are required.")
         from sqlalchemy import select
+
         from app.models import PersonalMemory
 
         mem = await self._session.scalar(
@@ -275,7 +315,7 @@ class DateTimeTool(BaseTool):
     requires_auth = False
 
     async def execute(self, **_: Any) -> ToolResult:
-        now = datetime.now(timezone.utc)
+        now = datetime.now(UTC)
         return self._ok(
             {
                 "utc": now.isoformat(),
@@ -377,6 +417,7 @@ class ConversationSearchTool(BaseTool):
         if not query.strip():
             return self._err("Query cannot be empty.")
         from sqlalchemy import select
+
         from app.models import Conversation, Message
 
         safe_limit = max(1, min(int(limit or 5), 20))
@@ -421,6 +462,7 @@ class ConversationHistoryTool(BaseTool):
         if not self._session or not self._user_id:
             return self._err("Conversation history requires an authenticated session.")
         from sqlalchemy import select
+
         from app.models import Conversation, Message
 
         safe_limit = max(1, min(int(limit or 10), 30))
@@ -495,6 +537,7 @@ class DocumentSearchTool(BaseTool):
         if not query.strip():
             return self._err("Query cannot be empty.")
         from sqlalchemy import select
+
         from app.models import Document
 
         escaped = _escape_ilike(query.strip())
@@ -535,6 +578,7 @@ class LearningAssistantTool(BaseTool):
         if not self._session or not self._user_id:
             return self._err("Learning assistant requires an authenticated session.")
         from sqlalchemy import select
+
         from app.models import LearningProgress, LearningTopic
         from app.services.learning import detect_weak_topics
 

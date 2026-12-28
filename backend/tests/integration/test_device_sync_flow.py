@@ -155,11 +155,14 @@ async def test_device_scoped_chat_voice_and_idempotency(
         "use_tools": False,
         "conversation_id": conversation_id,
         "idempotency_key": "device-chat-key-001",
+        "iot_compact": True,
     }
     first_chat = await client.post(
         "/api/v1/chat/", headers=device_headers, json=chat_payload
     )
     assert first_chat.status_code == 200
+    assert first_chat.json()["iot_compact"] is True
+    assert first_chat.json()["rag_chunks"] == 0
     retry_chat = await client.post(
         "/api/v1/chat/", headers=device_headers, json=chat_payload
     )

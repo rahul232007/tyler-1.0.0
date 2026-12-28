@@ -44,6 +44,25 @@ The initial combined package install encountered a temporary Windows file-lock/n
 - Faster-Whisper English and Tamil transcription
 - Learning, document, tool, rate-limit, and security unit tests
 
+## AI Tools and Memory Verification
+
+Command:
+
+```powershell
+backend\venv\Scripts\python.exe -m pytest backend\tests\unit\test_tools.py backend\tests\unit\test_search.py backend\tests\unit\test_chat_tool_streaming.py backend\tests\integration\test_memory_privacy.py -v
+```
+
+Result: **16 passed, 0 failed**.
+
+Verified:
+
+- Per-request tool registries are isolated.
+- Web search and memory tools honor request preferences.
+- Tool execution timeouts return structured failures.
+- Chat tool streaming preserves safe fallback behavior.
+- Sensitive memory privacy remains encrypted.
+- Memory creation uses PostgreSQL `ON CONFLICT DO NOTHING` for the composite memory uniqueness constraint.
+
 ## Schema and Migration Result
 
 The migration chain has a single head. Alembic initially detected one model drift: `PersonalMemory` lacked the composite `ix_personal_memories_user_category` index already created by migration 0003. The SQLAlchemy model now declares that index, and `alembic check` reports no new upgrade operations.

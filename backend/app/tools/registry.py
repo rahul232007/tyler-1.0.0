@@ -53,7 +53,7 @@ class ToolRegistry:
             if not isinstance(result, ToolResult):
                 result = ToolResult(success=True, output=result, tool_name=name)
             return result
-        except asyncio.TimeoutError:
+        except TimeoutError:
             logger.warning("Tool '%s' timed out after %.1fs", name, settings.tool_timeout_seconds)
             return ToolResult(
                 success=False,

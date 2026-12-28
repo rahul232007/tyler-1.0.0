@@ -13,7 +13,11 @@ Security:
 from __future__ import annotations
 
 import logging
+import re
+from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
+from uuid import UUID
 
 from app.core.config import get_settings
 
@@ -31,6 +35,65 @@ SUPPORTED_CONTENT_TYPES = {
 }
 
 SUPPORTED_EXTENSIONS = {".pdf", ".txt", ".md", ".markdown"}
+
+
+@dataclass(frozen=True)
+class RAGChunk:
+    document_id: UUID
+    filename: str
+    chunk_index: int
+    text: str
+    score: float
+
+
+@lru_cache(maxsize=256)
+def split_document_chunks(text: str, chunk_chars: int = 900, overlap: int = 120) -> tuple[str, ...]:
+    """Split extracted text into overlap-bounded chunks for fast local RAG retrieval."""
+    cleaned = re.sub(r"\s+", " ", text or "").strip()
+    if not cleaned:
+        return ()
+    chunk_chars = max(200, min(chunk_chars, 3000))
+    overlap = max(0, min(overlap, chunk_chars // 3))
+    chunks: list[str] = []
+    start = 0
+    while start < len(cleaned):
+        end = min(start + chunk_chars, len(cleaned))
+        chunks.append(cleaned[start:end].strip())
+        if end == len(cleaned):
+            break
+        start = end - overlap
+    return tuple(chunk for chunk in chunks if chunk)
+
+
+def rank_document_chunks(
+    query: str,
+    documents: list[tuple[UUID, str, str]],
+    *,
+    limit: int = 3,
+    chunk_chars: int = 900,
+) -> list[RAGChunk]:
+    """Rank document chunks with local TF embeddings to avoid model/network latency."""
+    from app.services.memory_service import text_similarity
+
+    ranked: list[RAGChunk] = []
+    safe_limit = max(1, min(limit, 10))
+    for document_id, filename, text in documents:
+        for chunk_index, chunk in enumerate(
+            split_document_chunks(text, chunk_chars=chunk_chars)
+        ):
+            score = text_similarity(query, chunk)
+            if score > 0:
+                ranked.append(
+                    RAGChunk(
+                        document_id=document_id,
+                        filename=filename,
+                        chunk_index=chunk_index,
+                        text=chunk,
+                        score=round(score, 4),
+                    )
+                )
+    ranked.sort(key=lambda item: (item.score, -item.chunk_index), reverse=True)
+    return ranked[:safe_limit]
 
 
 def validate_document(filename: str, content_type: str | None, size_bytes: int) -> None:
