@@ -21,6 +21,12 @@ class Settings(BaseSettings):
     access_token_expire_minutes: int = Field(
         default=60, ge=1, le=1440, alias="ACCESS_TOKEN_EXPIRE_MINUTES"
     )
+    refresh_token_expire_days: int = Field(
+        default=30, ge=1, le=365, alias="REFRESH_TOKEN_EXPIRE_DAYS"
+    )
+    strict_secret_validation: bool = Field(
+        default=False, alias="STRICT_SECRET_VALIDATION"
+    )
 
     # --- LLM ---
     default_ai_provider: str = Field(default="auto", alias="DEFAULT_AI_PROVIDER")
@@ -56,6 +62,18 @@ class Settings(BaseSettings):
 
     # --- Voice / STT ---
     whisper_model_size: str = Field(default="tiny", alias="WHISPER_MODEL_SIZE")
+    enable_local_mic: bool = Field(default=False, alias="ENABLE_LOCAL_MIC")
+
+    # --- LLM Timeouts & Health Cache ---
+    llm_timeout_seconds: float = Field(
+        default=45.0, ge=5.0, le=300.0, alias="LLM_TIMEOUT_SECONDS"
+    )
+    llm_health_ttl_seconds: float = Field(
+        default=30.0, ge=5.0, le=300.0, alias="LLM_HEALTH_TTL_SECONDS"
+    )
+    tool_timeout_seconds: float = Field(
+        default=10.0, ge=1.0, le=60.0, alias="TOOL_TIMEOUT_SECONDS"
+    )
 
     # --- Voice / TTS ---
     elevenlabs_api_key: str = Field(default="", alias="ELEVENLABS_API_KEY")
@@ -86,6 +104,10 @@ class Settings(BaseSettings):
 
     # --- Rate Limiting ---
     rate_limit_enabled: bool = Field(default=True, alias="RATE_LIMIT_ENABLED")
+    redis_url: str = Field(default="", alias="REDIS_URL")
+    trusted_proxies: str = Field(
+        default="127.0.0.1,::1", alias="TRUSTED_PROXIES"
+    )
 
     # --- Logging ---
     log_level: str = Field(default="INFO", alias="LOG_LEVEL")
@@ -98,8 +120,38 @@ class Settings(BaseSettings):
 
     # --- CORS ---
     frontend_url: str = Field(default="http://localhost:5173", alias="FRONTEND_URL")
+    cors_origins: str = Field(default="", alias="CORS_ORIGINS")
 
     model_config = {"env_file": ".env", "extra": "ignore"}
+
+    def validate_runtime_secrets(self) -> None:
+        """Fail fast when production/strict mode is configured with placeholder or weak secrets."""
+        if self.debug and not self.strict_secret_validation:
+            return
+        insecure_markers = (
+            "change-this",
+            "your-",
+            "changeme",
+            "default",
+            "secret-key-here",
+        )
+        for label, value in (
+            ("SECRET_KEY", self.secret_key),
+            ("MEMORY_ENCRYPTION_KEY", self.memory_encryption_key),
+        ):
+            normalized = (value or "").strip()
+            lower = normalized.lower()
+            if len(normalized) < 32 or any(m in lower for m in insecure_markers):
+                if self.strict_secret_validation:
+                    raise RuntimeError(
+                        f"{label} is weak or uses an insecure placeholder value."
+                    )
+                import logging
+
+                logging.getLogger(__name__).warning(
+                    "%s appears weak or placeholder-like; rotate before cloud deployment.",
+                    label,
+                )
 
 
 @lru_cache

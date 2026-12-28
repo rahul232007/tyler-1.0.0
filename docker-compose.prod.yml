@@ -1,0 +1,188 @@
+name: tyler
+
+x-default-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "5"
+
+services:
+  db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-tyler}
+      POSTGRES_USER: ${POSTGRES_ADMIN_USER:-tyler_admin}
+      POSTGRES_PASSWORD_FILE: /run/secrets/postgres_admin_password
+      TYLER_APP_USER: ${POSTGRES_APP_USER:-tyler_app}
+      TYLER_APP_DB_PASSWORD_FILE: /run/secrets/postgres_app_password
+    secrets:
+      - postgres_admin_password
+      - postgres_app_password
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./deploy/postgres-init/10-create-app-role.sh:/docker-entrypoint-initdb.d/10-create-app-role.sh:ro
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - pg_isready -U "$${POSTGRES_USER}" -d "$${POSTGRES_DB}"
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+    networks:
+      - backend
+    logging: *default-logging
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+    networks:
+      - backend
+    logging: *default-logging
+
+  migrate:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: "no"
+    env_file:
+      - .env.production
+    environment:
+      DEBUG: "false"
+      STRICT_SECRET_VALIDATION: "true"
+      DATABASE_URL_FILE: /run/secrets/database_url
+      SECRET_KEY_FILE: /run/secrets/secret_key
+      MEMORY_ENCRYPTION_KEY_FILE: /run/secrets/memory_encryption_key
+      REDIS_URL: redis://redis:6379/0
+      JARVIS_TIMING_LOG_PATH: /tmp/server_timings.jsonl
+    secrets:
+      - database_url
+      - secret_key
+      - memory_encryption_key
+    command: ["alembic", "upgrade", "head"]
+    depends_on:
+      db:
+        condition: service_healthy
+    networks:
+      - backend
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64m
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    logging: *default-logging
+
+  backend:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    init: true
+    env_file:
+      - .env.production
+    environment:
+      DEBUG: "false"
+      STRICT_SECRET_VALIDATION: "true"
+      DATABASE_URL_FILE: /run/secrets/database_url
+      SECRET_KEY_FILE: /run/secrets/secret_key
+      MEMORY_ENCRYPTION_KEY_FILE: /run/secrets/memory_encryption_key
+      REDIS_URL: redis://redis:6379/0
+      RATE_LIMIT_ENABLED: "true"
+      TRUSTED_PROXIES: ${TYLER_CADDY_IP:-172.30.0.2}/32
+      JARVIS_TIMING_LOG_PATH: /tmp/server_timings.jsonl
+    secrets:
+      - database_url
+      - secret_key
+      - memory_encryption_key
+    expose:
+      - "8000"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8000/ready"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 45s
+    networks:
+      - backend
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=512m
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    stop_grace_period: 45s
+    logging: *default-logging
+
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    environment:
+      TYLER_DOMAIN: ${TYLER_DOMAIN:?Set TYLER_DOMAIN in .env.production}
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      backend:
+        condition: service_healthy
+    healthcheck:
+      test:
+        - CMD
+        - caddy
+        - validate
+        - --config
+        - /etc/caddy/Caddyfile
+        - --adapter
+        - caddyfile
+      interval: 1m
+      timeout: 10s
+      retries: 3
+    networks:
+      backend:
+        ipv4_address: ${TYLER_CADDY_IP:-172.30.0.2}
+    security_opt:
+      - no-new-privileges:true
+    logging: *default-logging
+
+networks:
+  backend:
+    name: tyler_backend
+    ipam:
+      config:
+        - subnet: ${TYLER_DOCKER_SUBNET:-172.30.0.0/24}
+
+volumes:
+  postgres_data:
+  caddy_data:
+  caddy_config:
+
+secrets:
+  postgres_admin_password:
+    file: ${POSTGRES_ADMIN_PASSWORD_FILE:?Set POSTGRES_ADMIN_PASSWORD_FILE in .env.production}
+  postgres_app_password:
+    file: ${POSTGRES_APP_PASSWORD_FILE:?Set POSTGRES_APP_PASSWORD_FILE in .env.production}
+  database_url:
+    file: ${DATABASE_URL_FILE:?Set DATABASE_URL_FILE in .env.production}
+  secret_key:
+    file: ${SECRET_KEY_FILE:?Set SECRET_KEY_FILE in .env.production}
+  memory_encryption_key:
+    file: ${MEMORY_ENCRYPTION_KEY_FILE:?Set MEMORY_ENCRYPTION_KEY_FILE in .env.production}

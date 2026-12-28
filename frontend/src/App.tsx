@@ -25,7 +25,7 @@ function App() {
   const [voiceResponse, setVoiceResponse] = useState("");
   const [voiceStatus, setVoiceStatus] = useState("");
   const [voiceTelemetry, setVoiceTelemetry] = useState<string | null>(null);
-  const audioQueueRef = useRef<string[]>([]);
+  const audioQueueRef = useRef<{ base64: string; format: "mp3" | "wav" }[]>([]);
   const isPlayingRef = useRef(false);
 
   const login = async () => {
@@ -165,8 +165,9 @@ function App() {
       return;
     }
     isPlayingRef.current = true;
-    const nextB64 = audioQueueRef.current.shift()!;
-    const audio = new Audio(`data:audio/mp3;base64,${nextB64}`);
+    const nextAudio = audioQueueRef.current.shift()!;
+    const mimeType = nextAudio.format === "wav" ? "audio/wav" : "audio/mpeg";
+    const audio = new Audio(`data:${mimeType};base64,${nextAudio.base64}`);
     audio.onended = () => {
       playNextAudio();
     };
@@ -179,8 +180,8 @@ function App() {
     });
   };
 
-  const queueAudioChunk = (b64: string) => {
-    audioQueueRef.current.push(b64);
+  const queueAudioChunk = (base64: string, format: "mp3" | "wav") => {
+    audioQueueRef.current.push({ base64, format });
     if (!isPlayingRef.current) {
       playNextAudio();
     }
@@ -279,7 +280,7 @@ function App() {
                 if (firstAudioTime === null) {
                   firstAudioTime = Math.round(performance.now() - t0);
                 }
-                queueAudioChunk(data.audio_b64);
+                queueAudioChunk(data.audio_b64, data.audio_format === "wav" ? "wav" : "mp3");
               }
             } else if (data.type === "done") {
               const totalTime = Math.round(performance.now() - t0);

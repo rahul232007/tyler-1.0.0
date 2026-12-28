@@ -1,0 +1,14 @@
+{$TYLER_DOMAIN} {
+	log {
+		output stdout
+		format json
+	}
+	encode zstd gzip
+	header {
+		X-Content-Type-Options nosniff
+		X-Frame-Options DENY
+		Referrer-Policy strict-origin-when-cross-origin
+		Strict-Transport-Security "max-age=31536000"
+	}
+	reverse_proxy backend:8000
+}

@@ -11,6 +11,7 @@ slowapi>=0.1.9
 sqlalchemy[asyncio]>=2.0.35
 asyncpg>=0.29.0
 alembic>=1.13.2
+redis>=5.0.0
 
 # --- Data Validation ---
 pydantic>=2.9.2
@@ -28,6 +29,7 @@ numpy>=1.26.4
 
 # --- Voice - Text to Speech ---
 elevenlabs>=1.9.0
+pyttsx3>=2.90
 
 # --- Web Research ---
 duckduckgo-search>=6.3.5
@@ -49,7 +51,8 @@ python-dotenv>=1.0.1
 aiofiles>=24.1.0
 rich>=13.8.1
 
-# --- Testing ---
+# --- Testing & Linting ---
 pytest>=8.3.0
 pytest-asyncio>=0.24.0
 anyio>=4.4.0
+ruff>=0.6.0

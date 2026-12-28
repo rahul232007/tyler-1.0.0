@@ -30,7 +30,7 @@ class UserUpdate(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     display_name: str | None = Field(default=None, min_length=1, max_length=120)
-    preferences: dict[str, Any] | None = None
+    preferences: UserPreferences | None = None
 
     @model_validator(mode="after")
     def require_change(self) -> UserUpdate:

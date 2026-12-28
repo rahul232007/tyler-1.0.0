@@ -1,0 +1,15 @@
+[Unit]
+Description=Create and verify a TYLER PostgreSQL backup
+After=docker.service
+Requires=docker.service
+
+[Service]
+Type=oneshot
+User=tyler
+Group=tyler
+WorkingDirectory=/opt/tyler
+Environment=TYLER_BACKUP_DIR=/mnt/secure-backups/tyler
+ExecStart=/opt/tyler/deploy/backup-postgres.sh
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true

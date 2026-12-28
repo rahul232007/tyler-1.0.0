@@ -28,6 +28,8 @@ class MessageRead(BaseModel):
     role: str
     content: str
     model_provider: str | None
+    device_id: UUID | None = None
+    idempotency_key: str | None = None
     created_at: datetime
 
 

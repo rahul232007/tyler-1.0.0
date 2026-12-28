@@ -57,7 +57,9 @@ async def test_real_faster_whisper_tamil_transcription():
 
 
 @pytest.mark.asyncio
-async def test_transcribe_audio_upload_endpoint(client: AsyncClient):
+async def test_transcribe_audio_upload_endpoint(
+    client: AsyncClient, auth_headers: dict[str, str]
+):
     """Test POST /voice/transcribe with real audio file upload."""
     assert ENGLISH_WAV.exists()
 
@@ -66,12 +68,25 @@ async def test_transcribe_audio_upload_endpoint(client: AsyncClient):
 
     files = {"audio_file": ("sample_english_speech.wav", file_bytes, "audio/wav")}
     res = await client.post(
-        "/api/v1/voice/transcribe", files=files, data={"language": "en"}
+        "/api/v1/voice/transcribe",
+        files=files,
+        data={"language": "en"},
+        headers=auth_headers,
     )
     assert res.status_code == 200
     data = res.json()
     assert "text" in data
     assert len(data["text"]) > 0
+
+
+@pytest.mark.asyncio
+async def test_transcribe_audio_requires_authentication(client: AsyncClient):
+    response = await client.post(
+        "/api/v1/voice/transcribe",
+        files={"audio_file": ("sample.wav", b"not decoded without auth", "audio/wav")},
+        data={"language": "en"},
+    )
+    assert response.status_code == 401
 
 
 def test_tts_configuration():

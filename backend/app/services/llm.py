@@ -1,18 +1,26 @@
 """
-JARVIS - LLM Service (Modular Dual AI Provider Router)
+TYLER / JARVIS - Centralized LLM Router & Provider Abstraction
 Supports:
-  - Gemini Provider (Online - Google)
-  - NVIDIA Provider (Online - NVIDIA NIM / OpenAI Compatible)
-  - Ollama Provider (Offline local - qwen2.5:3b)
+  - Ollama Provider (Local / Self-hosted)
+  - NVIDIA Provider (NVIDIA NIM / OpenAI-compatible API)
+  - Gemini Provider (Google Generative AI)
 
-Centralized AI Router with task routing, capability-aware selection,
-and bounded fallback.
+Features:
+  - Request-scoped LLMCallContext & LLMResult (no shared singleton state races)
+  - TTL-cached provider health checks (avoids per-request network pings)
+  - Task-aware routing & configurable provider priority
+  - Bounded retries, timeouts, error classification, token & latency tracking
 """
 
+from __future__ import annotations
+
+import asyncio
 import json
 import logging
+import time
 from abc import ABC, abstractmethod
 from collections.abc import AsyncGenerator
+from dataclasses import dataclass, field
 from enum import Enum
 
 import google.generativeai as genai
@@ -64,6 +72,13 @@ def _safe_provider_message(exc: Exception) -> str:
     return "provider service unavailable"
 
 
+def _is_transient_error(exc: Exception) -> bool:
+    msg = str(exc).lower()
+    return isinstance(exc, (TimeoutError, asyncio.TimeoutError, httpx.TimeoutException, httpx.ConnectError)) or any(
+        k in msg for k in ("timeout", "temporarily", "502", "503", "504", "connection")
+    )
+
+
 class TaskType(str, Enum):
     GENERAL_CHAT = "general_chat"
     VISION = "vision"
@@ -71,42 +86,101 @@ class TaskType(str, Enum):
     TOOL_CALLING = "tool_calling"
     CODING = "coding"
     SPECIALIZED = "specialized"
+    VOICE = "voice"
+
+
+@dataclass
+class LLMCallContext:
+    """Request-scoped mutable state so concurrent calls never race on the singleton."""
+
+    provider_used: str | None = None
+    model_used: str | None = None
+    fallback_used: bool = False
+    attempted_providers: list[str] = field(default_factory=list)
+    latency_ms: float = 0.0
+    input_tokens: int | None = None
+    output_tokens: int | None = None
+
+
+@dataclass
+class LLMResult:
+    """Complete generation output with per-call provenance and telemetry."""
+
+    text: str
+    provider_used: str
+    model_used: str
+    fallback_used: bool
+    attempted_providers: list[str]
+    latency_ms: float
+    input_tokens: int | None = None
+    output_tokens: int | None = None
 
 
 # ─────────────────────────────────────────────
-# Base Interface — all providers must implement this
+# Base Interface
 # ─────────────────────────────────────────────
 class BaseLLMProvider(ABC):
     name: str = "base"
     model_name: str = ""
 
+    def __init__(self) -> None:
+        self._health_cached_value: bool | None = None
+        self._health_cached_until: float = 0.0
+        self._cooldown_until: float = 0.0
+
+    def mark_unhealthy(self, cooldown_seconds: float | None = None) -> None:
+        ttl = cooldown_seconds if cooldown_seconds is not None else settings.llm_health_ttl_seconds
+        now = time.monotonic()
+        self._cooldown_until = now + ttl
+        self._health_cached_value = False
+        self._health_cached_until = now + ttl
+
+    def mark_healthy(self) -> None:
+        now = time.monotonic()
+        self._cooldown_until = 0.0
+        self._health_cached_value = True
+        self._health_cached_until = now + settings.llm_health_ttl_seconds
+
     @abstractmethod
-    async def generate(self, prompt: str, system: str = "") -> str:
-        """Generate a response for the given prompt."""
+    async def _probe_availability(self) -> bool:
+        ...
+
+    async def is_available(self, bypass_cache: bool = False) -> bool:
+        now = time.monotonic()
+        if not bypass_cache:
+            if now < self._cooldown_until:
+                return False
+            if self._health_cached_value is not None and now < self._health_cached_until:
+                return self._health_cached_value
+        ok = await self._probe_availability()
+        self._health_cached_value = ok
+        self._health_cached_until = time.monotonic() + settings.llm_health_ttl_seconds
+        return ok
+
+    @abstractmethod
+    async def generate(
+        self, prompt: str, system: str = "", max_tokens: int | None = None
+    ) -> str:
         ...
 
     @abstractmethod
-    async def stream(self, prompt: str, system: str = "") -> AsyncGenerator[str, None]:
-        """Stream a response token by token."""
-        ...
-
-    @abstractmethod
-    async def is_available(self) -> bool:
-        """Check if this provider is currently reachable."""
+    async def stream(
+        self, prompt: str, system: str = "", max_tokens: int | None = None
+    ) -> AsyncGenerator[str, None]:
         ...
 
     def supports_task(self, task_type: str) -> bool:
-        """Return True if this provider/model capability supports the given task type."""
         return True
 
 
 # ─────────────────────────────────────────────
-# Gemini Provider (Online - Google)
+# Gemini Provider
 # ─────────────────────────────────────────────
 class GeminiProvider(BaseLLMProvider):
     name = "gemini"
 
-    def __init__(self):
+    def __init__(self) -> None:
+        super().__init__()
         self.model_name = (settings.gemini_model or "gemini-1.5-flash").strip()
         self.api_key = (settings.gemini_api_key or "").strip()
         if self.api_key:
@@ -122,53 +196,78 @@ class GeminiProvider(BaseLLMProvider):
             )
 
     def supports_task(self, task_type: str) -> bool:
-        # Gemini 1.5 Flash supports general chat, vision, multimodal, tool calling, coding, specialized
         return True
 
-    async def is_available(self) -> bool:
-        if not self.api_key or not self.model_name:
-            logger.warning(
-                "Gemini unavailable: missing API key or model configuration."
-            )
+    async def _probe_availability(self) -> bool:
+        if not self.api_key or not self.model_name or self.model is None:
             return False
-        try:
-            async with httpx.AsyncClient(timeout=5.0) as client:
-                response = await client.get("https://www.google.com")
-                return response.status_code == 200
-        except Exception as exc:
-            logger.warning("Gemini unavailable: %s", _safe_provider_message(exc))
-            return False
+        # Do not ping external non-API domains on every request; trust valid configuration
+        # unless recent calls triggered a cooldown via mark_unhealthy().
+        return time.monotonic() >= self._cooldown_until
 
-    async def generate(self, prompt: str, system: str = "") -> str:
+    def _build_model_and_prompt(
+        self, prompt: str, system: str, max_tokens: int | None
+    ) -> tuple[object, str]:
         if self.model is None:
             raise RuntimeError(
                 "Gemini provider is missing API key or model configuration."
             )
-        full_prompt = f"{system}\n\n{prompt}" if system else prompt
+        if max_tokens is None and not system:
+            return self.model, prompt
+
+        gen_cfg = {
+            "temperature": 0.7,
+            "max_output_tokens": max_tokens if max_tokens and max_tokens > 0 else 2048,
+        }
         try:
-            response = await self.model.generate_content_async(full_prompt)
+            model = genai.GenerativeModel(
+                model_name=self.model_name,
+                generation_config=gen_cfg,
+                system_instruction=system or None,
+            )
+            return model, prompt
+        except TypeError:
+            full_prompt = f"{system}\n\n{prompt}" if system else prompt
+            return self.model, full_prompt
+
+    async def generate(
+        self, prompt: str, system: str = "", max_tokens: int | None = None
+    ) -> str:
+        model, effective_prompt = self._build_model_and_prompt(
+            prompt, system, max_tokens
+        )
+        try:
+            response = await asyncio.wait_for(
+                model.generate_content_async(effective_prompt),
+                timeout=settings.llm_timeout_seconds,
+            )
             if not response or not hasattr(response, "text") or not response.text:
                 raise RuntimeError("Gemini returned an empty response.")
+            self.mark_healthy()
             return response.text
         except Exception as exc:
+            self.mark_unhealthy()
             logger.warning("Gemini generation failed: %s", _safe_provider_message(exc))
             raise RuntimeError(
                 f"Gemini is unavailable: {_safe_provider_message(exc)}"
             ) from exc
 
-    async def stream(self, prompt: str, system: str = "") -> AsyncGenerator[str, None]:
-        if self.model is None:
-            raise RuntimeError(
-                "Gemini provider is missing API key or model configuration."
-            )
-        full_prompt = f"{system}\n\n{prompt}" if system else prompt
+    async def stream(
+        self, prompt: str, system: str = "", max_tokens: int | None = None
+    ) -> AsyncGenerator[str, None]:
+        model, effective_prompt = self._build_model_and_prompt(
+            prompt, system, max_tokens
+        )
         try:
-            async for chunk in await self.model.generate_content_async(
-                full_prompt, stream=True
+            stream_coro = model.generate_content_async(effective_prompt, stream=True)
+            async for chunk in await asyncio.wait_for(
+                stream_coro, timeout=settings.llm_timeout_seconds
             ):
                 if chunk and hasattr(chunk, "text") and chunk.text:
                     yield chunk.text
+            self.mark_healthy()
         except Exception as exc:
+            self.mark_unhealthy()
             logger.warning("Gemini streaming failed: %s", _safe_provider_message(exc))
             raise RuntimeError(
                 f"Gemini streaming unavailable: {_safe_provider_message(exc)}"
@@ -176,12 +275,13 @@ class GeminiProvider(BaseLLMProvider):
 
 
 # ─────────────────────────────────────────────
-# NVIDIA Provider (Online - NVIDIA NIM / OpenAI compatible API)
+# NVIDIA NIM Provider (OpenAI-compatible)
 # ─────────────────────────────────────────────
 class NVIDIAProvider(BaseLLMProvider):
     name = "nvidia"
 
-    def __init__(self):
+    def __init__(self) -> None:
+        super().__init__()
         self.api_key = (settings.nvidia_api_key or "").strip()
         self.base_url = (
             (settings.nvidia_base_url or "https://integrate.api.nvidia.com/v1")
@@ -194,32 +294,34 @@ class NVIDIAProvider(BaseLLMProvider):
 
     def supports_task(self, task_type: str) -> bool:
         model_lower = self.model_name.lower()
-        if task_type in (TaskType.VISION, TaskType.MULTIMODAL):
+        if task_type in (TaskType.VISION.value, TaskType.MULTIMODAL.value):
             return any(k in model_lower for k in ("vision", "vl", "multimodal", "neva"))
-        if task_type == TaskType.TOOL_CALLING:
-            return any(k in model_lower for k in ("tool", "fc", "function"))
+        if task_type == TaskType.TOOL_CALLING.value:
+            # Structured JSON tool prompts work with instruct models as well
+            return True
         return True
 
-    async def is_available(self) -> bool:
+    async def _probe_availability(self) -> bool:
         if not self.api_key or not self.model_name:
             return False
         try:
             headers = {"Authorization": f"Bearer {self.api_key}"}
             async with httpx.AsyncClient(timeout=5.0) as client:
-                url = f"{self.base_url}/models"
-                response = await client.get(url, headers=headers)
+                response = await client.get(f"{self.base_url}/models", headers=headers)
                 if response.status_code in (200, 204):
                     data = response.json()
                     model_ids = [
                         m.get("id") for m in data.get("data", []) if isinstance(m, dict)
                     ]
-                    return self.model_name in model_ids
+                    return not model_ids or self.model_name in model_ids
                 return False
         except Exception as exc:
             logger.warning("NVIDIA unavailable: %s", _safe_provider_message(exc))
             return False
 
-    async def generate(self, prompt: str, system: str = "") -> str:
+    async def generate(
+        self, prompt: str, system: str = "", max_tokens: int | None = None
+    ) -> str:
         if not self.api_key or not self.model_name:
             raise RuntimeError(
                 "NVIDIA provider is missing API key or model configuration."
@@ -238,24 +340,29 @@ class NVIDIAProvider(BaseLLMProvider):
             "model": self.model_name,
             "messages": messages,
             "temperature": 0.7,
-            "max_tokens": 2048,
+            "max_tokens": max_tokens if max_tokens and max_tokens > 0 else 2048,
         }
 
         try:
-            async with httpx.AsyncClient(timeout=30.0) as client:
-                url = f"{self.base_url}/chat/completions"
-                response = await client.post(url, headers=headers, json=payload)
+            async with httpx.AsyncClient(timeout=settings.llm_timeout_seconds) as client:
+                response = await client.post(
+                    f"{self.base_url}/chat/completions", headers=headers, json=payload
+                )
                 if response.status_code != 200:
                     raise RuntimeError(f"NVIDIA API status code {response.status_code}")
                 data = response.json()
+                self.mark_healthy()
                 return data["choices"][0]["message"]["content"]
         except Exception as exc:
+            self.mark_unhealthy()
             logger.warning("NVIDIA generation failed: %s", _safe_provider_message(exc))
             raise RuntimeError(
                 f"NVIDIA provider unavailable: {_safe_provider_message(exc)}"
             ) from exc
 
-    async def stream(self, prompt: str, system: str = "") -> AsyncGenerator[str, None]:
+    async def stream(
+        self, prompt: str, system: str = "", max_tokens: int | None = None
+    ) -> AsyncGenerator[str, None]:
         if not self.api_key or not self.model_name:
             raise RuntimeError(
                 "NVIDIA provider is missing API key or model configuration."
@@ -274,15 +381,17 @@ class NVIDIAProvider(BaseLLMProvider):
             "model": self.model_name,
             "messages": messages,
             "temperature": 0.7,
-            "max_tokens": 2048,
+            "max_tokens": max_tokens if max_tokens and max_tokens > 0 else 2048,
             "stream": True,
         }
 
         try:
-            async with httpx.AsyncClient(timeout=30.0) as client:
-                url = f"{self.base_url}/chat/completions"
+            async with httpx.AsyncClient(timeout=settings.llm_timeout_seconds) as client:
                 async with client.stream(
-                    "POST", url, headers=headers, json=payload
+                    "POST",
+                    f"{self.base_url}/chat/completions",
+                    headers=headers,
+                    json=payload,
                 ) as response:
                     if response.status_code != 200:
                         raise RuntimeError(
@@ -305,7 +414,9 @@ class NVIDIAProvider(BaseLLMProvider):
                                     yield content
                             except json.JSONDecodeError:
                                 continue
+            self.mark_healthy()
         except Exception as exc:
+            self.mark_unhealthy()
             logger.warning("NVIDIA streaming failed: %s", _safe_provider_message(exc))
             raise RuntimeError(
                 f"NVIDIA provider streaming unavailable: {_safe_provider_message(exc)}"
@@ -313,12 +424,13 @@ class NVIDIAProvider(BaseLLMProvider):
 
 
 # ─────────────────────────────────────────────
-# Ollama Provider (Offline - Local qwen2.5:3b)
+# Ollama Provider (Local / Self-hosted)
 # ─────────────────────────────────────────────
 class OllamaProvider(BaseLLMProvider):
     name = "ollama"
 
-    def __init__(self):
+    def __init__(self) -> None:
+        super().__init__()
         host = settings.ollama_base_url
         if "localhost" in host:
             host = host.replace("localhost", "127.0.0.1")
@@ -326,11 +438,11 @@ class OllamaProvider(BaseLLMProvider):
         self.model_name = settings.ollama_model
 
     def supports_task(self, task_type: str) -> bool:
-        if task_type in (TaskType.VISION, TaskType.MULTIMODAL, TaskType.TOOL_CALLING):
-            return False
+        if task_type in (TaskType.VISION.value, TaskType.MULTIMODAL.value):
+            return any(k in self.model_name.lower() for k in ("llava", "vision", "vl"))
         return True
 
-    async def is_available(self) -> bool:
+    async def _probe_availability(self) -> bool:
         base_url = settings.ollama_base_url.rstrip("/")
         urls_to_try = [base_url]
         if "localhost" in base_url:
@@ -351,7 +463,7 @@ class OllamaProvider(BaseLLMProvider):
                         ):
                             return True
             except Exception as exc:
-                logger.warning(
+                logger.debug(
                     "Ollama check failed for %s: %s", url, _safe_provider_message(exc)
                 )
                 continue
@@ -359,56 +471,74 @@ class OllamaProvider(BaseLLMProvider):
         return False
 
     async def generate(
-        self, prompt: str, system: str = "", num_predict: int = -1
+        self,
+        prompt: str,
+        system: str = "",
+        max_tokens: int | None = None,
+        num_predict: int = -1,
     ) -> str:
         messages = []
         if system:
             messages.append({"role": "system", "content": system})
         messages.append({"role": "user", "content": prompt})
 
+        effective_limit = max_tokens if max_tokens and max_tokens > 0 else num_predict
         options: dict = {
-            "keep_alive": "60m",  # Keep model loaded 60 min; prevents cold reload
-            "num_ctx": 2048,  # Reduced context → lower RAM pressure & faster decode
+            "keep_alive": "60m",
+            "num_ctx": 2048,
         }
-        if num_predict > 0:
-            options["num_predict"] = num_predict  # Voice mode: limit output tokens
+        if effective_limit and effective_limit > 0:
+            options["num_predict"] = effective_limit
 
         try:
-            response = await self.client.chat(
-                model=self.model_name,
-                messages=messages,
-                options=options,
+            response = await asyncio.wait_for(
+                self.client.chat(
+                    model=self.model_name,
+                    messages=messages,
+                    options=options,
+                ),
+                timeout=settings.llm_timeout_seconds,
             )
+            self.mark_healthy()
             if isinstance(response, dict):
                 return response["message"]["content"]
             return response.message.content
         except Exception as exc:
+            self.mark_unhealthy()
             logger.warning("Ollama generation failed: %s", _safe_provider_message(exc))
             raise RuntimeError(
                 f"Ollama is unavailable or model is not installed: {_safe_provider_message(exc)}"
             ) from exc
 
     async def stream(
-        self, prompt: str, system: str = "", num_predict: int = -1
+        self,
+        prompt: str,
+        system: str = "",
+        max_tokens: int | None = None,
+        num_predict: int = -1,
     ) -> AsyncGenerator[str, None]:
         messages = []
         if system:
             messages.append({"role": "system", "content": system})
         messages.append({"role": "user", "content": prompt})
 
+        effective_limit = max_tokens if max_tokens and max_tokens > 0 else num_predict
         options: dict = {
-            "keep_alive": "60m",  # Keep model hot
-            "num_ctx": 2048,  # Smaller context = faster decode
+            "keep_alive": "60m",
+            "num_ctx": 2048,
         }
-        if num_predict > 0:
-            options["num_predict"] = num_predict  # Voice: cap output at ~120 tokens
+        if effective_limit and effective_limit > 0:
+            options["num_predict"] = effective_limit
 
         try:
-            async for chunk in await self.client.chat(
-                model=self.model_name,
-                messages=messages,
-                stream=True,
-                options=options,
+            async for chunk in await asyncio.wait_for(
+                self.client.chat(
+                    model=self.model_name,
+                    messages=messages,
+                    stream=True,
+                    options=options,
+                ),
+                timeout=settings.llm_timeout_seconds,
             ):
                 content = (
                     chunk["message"]["content"]
@@ -417,7 +547,9 @@ class OllamaProvider(BaseLLMProvider):
                 )
                 if content:
                     yield content
+            self.mark_healthy()
         except Exception as exc:
+            self.mark_unhealthy()
             logger.warning("Ollama streaming failed: %s", _safe_provider_message(exc))
             raise RuntimeError(
                 f"Ollama streaming unavailable: {_safe_provider_message(exc)}"
@@ -428,7 +560,7 @@ class OllamaProvider(BaseLLMProvider):
 # Centralized AI Router & LLM Service
 # ─────────────────────────────────────────────
 class LLMService:
-    def __init__(self):
+    def __init__(self) -> None:
         self.gemini = GeminiProvider()
         self.nvidia = NVIDIAProvider()
         self.ollama = OllamaProvider()
@@ -439,6 +571,8 @@ class LLMService:
             "ollama": self.ollama,
         }
 
+        # Informational last-seen fields (never rely on these for per-request correctness;
+        # use LLMCallContext / LLMResult instead).
         self.last_provider_used: str | None = None
         self.last_model_used: str | None = None
         self.last_fallback_info: dict | None = None
@@ -479,7 +613,6 @@ class LLMService:
             provider_override or settings.active_default_provider
         ).lower()
 
-        # Explicit provider requested by caller or config
         if configured_provider in self._providers:
             primary = self._providers[configured_provider]
             chain = [primary]
@@ -488,32 +621,30 @@ class LLMService:
                     chain.append(p_inst)
             return chain
 
-        # Default priority:
-        # 1. Ollama  - local/offline primary
-        # 2. NVIDIA  - online secondary
-        # 3. Gemini  - online fallback
-        if task_type in {
-            TaskType.CODING.value,
-            TaskType.GENERAL_CHAT.value,
-        }:
-            chain = [self.ollama, self.nvidia, self.gemini]
-        else:
-            chain = [self.ollama, self.nvidia, self.gemini]
+        # Task-aware priority in auto mode:
+        if task_type in (TaskType.VISION.value, TaskType.MULTIMODAL.value):
+            return [self.gemini, self.nvidia, self.ollama]
+        if task_type in (TaskType.TOOL_CALLING.value, TaskType.SPECIALIZED.value):
+            return [self.nvidia, self.gemini, self.ollama]
+        # GENERAL_CHAT, CODING, VOICE prioritize local Ollama first, then NVIDIA -> Gemini
+        return [self.ollama, self.nvidia, self.gemini]
 
-        return chain
-
-    async def generate(
+    async def generate_with_meta(
         self,
         prompt: str,
         system: str = "",
         task_type: str | None = None,
         provider_override: str | None = None,
-    ) -> str:
+        max_tokens: int | None = None,
+        context: LLMCallContext | None = None,
+    ) -> LLMResult:
+        ctx = context or LLMCallContext()
         resolved_task = task_type or self.detect_task_type(prompt, system)
         chain = self.get_provider_chain(resolved_task, provider_override)
 
-        attempted = []
-        last_error = None
+        attempted: list[str] = []
+        last_error: Exception | None = None
+        t0 = time.perf_counter()
 
         for provider in chain:
             if not provider.supports_task(resolved_task):
@@ -533,29 +664,84 @@ class LLMService:
                 continue
 
             attempted.append(provider.name)
-            try:
-                result = await provider.generate(prompt, system)
-                self.last_provider_used = provider.name
-                self.last_model_used = provider.model_name
-                self.last_fallback_info = {
-                    "fallback_used": len(attempted) > 1,
-                    "primary_provider": attempted[0],
-                    "actual_provider": provider.name,
-                    "attempted_providers": attempted,
-                }
-                return result
-            except Exception as exc:
-                logger.warning(
-                    "Provider %s failed during generate: %s",
-                    provider.name,
-                    _safe_provider_message(exc),
-                )
-                last_error = exc
-                continue
+            for attempt in range(2):  # 1 retry for transient errors
+                try:
+                    result_text = await provider.generate(
+                        prompt, system, max_tokens=max_tokens
+                    )
+                    latency_ms = round((time.perf_counter() - t0) * 1000, 2)
+                    in_tok = max(1, (len(system) + len(prompt)) // 4)
+                    out_tok = max(1, len(result_text) // 4)
+
+                    ctx.provider_used = provider.name
+                    ctx.model_used = provider.model_name
+                    ctx.fallback_used = len(attempted) > 1
+                    ctx.attempted_providers = list(attempted)
+                    ctx.latency_ms = latency_ms
+                    ctx.input_tokens = in_tok
+                    ctx.output_tokens = out_tok
+
+                    self.last_provider_used = provider.name
+                    self.last_model_used = provider.model_name
+                    self.last_fallback_info = {
+                        "fallback_used": ctx.fallback_used,
+                        "primary_provider": attempted[0],
+                        "actual_provider": provider.name,
+                        "attempted_providers": list(attempted),
+                    }
+
+                    logger.info(
+                        "LLM generate complete | provider=%s | model=%s | task=%s | latency=%.1fms | fallback=%s",
+                        provider.name,
+                        provider.model_name,
+                        resolved_task,
+                        latency_ms,
+                        ctx.fallback_used,
+                    )
+                    return LLMResult(
+                        text=result_text,
+                        provider_used=provider.name,
+                        model_used=provider.model_name,
+                        fallback_used=ctx.fallback_used,
+                        attempted_providers=list(attempted),
+                        latency_ms=latency_ms,
+                        input_tokens=in_tok,
+                        output_tokens=out_tok,
+                    )
+                except Exception as exc:
+                    last_error = exc
+                    if attempt == 0 and _is_transient_error(exc):
+                        await asyncio.sleep(0.25)
+                        continue
+                    logger.warning(
+                        "Provider %s failed during generate: %s",
+                        provider.name,
+                        _safe_provider_message(exc),
+                    )
+                    break
 
         raise RuntimeError(
             "No available AI provider could fulfill the request."
         ) from last_error
+
+    async def generate(
+        self,
+        prompt: str,
+        system: str = "",
+        task_type: str | None = None,
+        provider_override: str | None = None,
+        max_tokens: int | None = None,
+        context: LLMCallContext | None = None,
+    ) -> str:
+        res = await self.generate_with_meta(
+            prompt=prompt,
+            system=system,
+            task_type=task_type,
+            provider_override=provider_override,
+            max_tokens=max_tokens,
+            context=context,
+        )
+        return res.text
 
     async def stream(
         self,
@@ -563,12 +749,16 @@ class LLMService:
         system: str = "",
         task_type: str | None = None,
         provider_override: str | None = None,
+        max_tokens: int | None = None,
+        context: LLMCallContext | None = None,
     ) -> AsyncGenerator[str, None]:
+        ctx = context or LLMCallContext()
         resolved_task = task_type or self.detect_task_type(prompt, system)
         chain = self.get_provider_chain(resolved_task, provider_override)
 
-        attempted = []
-        last_error = None
+        attempted: list[str] = []
+        last_error: Exception | None = None
+        t0 = time.perf_counter()
 
         for provider in chain:
             if not provider.supports_task(resolved_task):
@@ -590,18 +780,31 @@ class LLMService:
             attempted.append(provider.name)
             try:
                 first_token = True
-                async for token in provider.stream(prompt, system):
+                char_count = 0
+                async for token in provider.stream(
+                    prompt, system, max_tokens=max_tokens
+                ):
                     if first_token:
+                        ctx.provider_used = provider.name
+                        ctx.model_used = provider.model_name
+                        ctx.fallback_used = len(attempted) > 1
+                        ctx.attempted_providers = list(attempted)
+
                         self.last_provider_used = provider.name
                         self.last_model_used = provider.model_name
                         self.last_fallback_info = {
-                            "fallback_used": len(attempted) > 1,
+                            "fallback_used": ctx.fallback_used,
                             "primary_provider": attempted[0],
                             "actual_provider": provider.name,
-                            "attempted_providers": attempted,
+                            "attempted_providers": list(attempted),
                         }
                         first_token = False
+                    char_count += len(token)
                     yield token
+
+                ctx.latency_ms = round((time.perf_counter() - t0) * 1000, 2)
+                ctx.input_tokens = max(1, (len(system) + len(prompt)) // 4)
+                ctx.output_tokens = max(1, char_count // 4) if char_count else 0
                 return
             except Exception as exc:
                 logger.warning(
@@ -617,18 +820,17 @@ class LLMService:
         ) from last_error
 
     async def status(self) -> dict:
-        """Return availability status of all providers."""
+        """Return fresh availability status of all providers."""
         return {
-            "gemini_available": await self.gemini.is_available(),
-            "nvidia_available": await self.nvidia.is_available(),
-            "ollama_available": await self.ollama.is_available(),
+            "gemini_available": await self.gemini.is_available(bypass_cache=True),
+            "nvidia_available": await self.nvidia.is_available(bypass_cache=True),
+            "ollama_available": await self.ollama.is_available(bypass_cache=True),
             "active_provider": settings.active_default_provider,
             "last_provider_used": self.last_provider_used,
             "last_model_used": self.last_model_used,
         }
 
 
-# Singleton instance
 _llm_service: LLMService | None = None
 
 

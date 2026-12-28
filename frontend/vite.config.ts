@@ -8,7 +8,7 @@ export default defineConfig(({ mode }) => {
     plugins: [react()],
     define: {
       'import.meta.env.VITE_API_BASE_URL': JSON.stringify(
-        env.VITE_API_BASE_URL ?? (mode === 'development' ? '' : 'http://localhost:8000'),
+        env.VITE_API_BASE_URL ?? '',
       ),
     },
     server: {

@@ -337,6 +337,11 @@ async def submit_practice(
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail="Practice session not found."
         )
+    if practice_session.status == "completed":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="This practice session has already been submitted.",
+        )
 
     questions = practice_session.questions or []
     if not questions:

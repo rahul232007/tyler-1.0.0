@@ -1,5 +1,7 @@
-"""Password hashing and access-token utilities using pure bcrypt and python-jose."""
+"""Password hashing, JWT access tokens, and opaque refresh/device token helpers."""
 
+import hashlib
+import secrets
 from datetime import datetime, timedelta, timezone
 from uuid import UUID
 
@@ -33,12 +35,18 @@ def verify_password(password: str, password_hash: str | None) -> bool:
         return False
 
 
-def create_access_token(user_id: UUID, token_version: int) -> str:
+def create_access_token(
+    user_id: UUID,
+    token_version: int,
+    device_id: UUID | None = None,
+) -> str:
     """Create a short-lived JWT signed with the configured secret key."""
     expires_at = datetime.now(timezone.utc) + timedelta(
         minutes=settings.access_token_expire_minutes
     )
-    payload = {"sub": str(user_id), "tv": token_version, "exp": expires_at}
+    payload: dict = {"sub": str(user_id), "tv": token_version, "exp": expires_at}
+    if device_id is not None:
+        payload["did"] = str(device_id)
     return jwt.encode(payload, settings.secret_key, algorithm=settings.jwt_algorithm)
 
 
@@ -47,10 +55,30 @@ def decode_access_token(token: str) -> dict:
     return jwt.decode(token, settings.secret_key, algorithms=[settings.jwt_algorithm])
 
 
+def generate_opaque_token(prefix: str = "tyler") -> str:
+    """Generate a high-entropy opaque token for refresh or device credentials."""
+    return f"{prefix}_{secrets.token_urlsafe(48)}"
+
+
+def hash_opaque_token(token: str) -> str:
+    """Return a SHA-256 hex digest of an opaque token for safe DB storage."""
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+def verify_opaque_token(token: str, expected_hash: str | None) -> bool:
+    """Constant-time verification of an opaque token against its SHA-256 hash."""
+    if not token or not expected_hash:
+        return False
+    return secrets.compare_digest(hash_opaque_token(token), expected_hash)
+
+
 __all__ = [
     "JWTError",
     "create_access_token",
     "decode_access_token",
+    "generate_opaque_token",
+    "hash_opaque_token",
     "hash_password",
+    "verify_opaque_token",
     "verify_password",
 ]

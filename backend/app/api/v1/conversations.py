@@ -15,6 +15,7 @@ from app.schemas.conversation import (
     ConversationRead,
     ConversationUpdate,
 )
+from app.services.sync import record_sync_event
 
 router = APIRouter(prefix="/conversations", tags=["Conversations"])
 
@@ -202,6 +203,9 @@ async def delete_conversation(
     conversation = await get_owned_conversation(
         conversation_id, current_user.id, session
     )
+    record_sync_event(
+        session, current_user.id, "conversation", conversation.id, "delete"
+    )
     await session.delete(conversation)
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
@@ -220,6 +224,9 @@ async def delete_conversation_history(
     )
     result = await session.execute(
         delete(Message).where(Message.conversation_id == conversation.id)
+    )
+    record_sync_event(
+        session, current_user.id, "conversation", conversation.id, "clear_messages"
     )
     return ConversationDeleteHistoryResponse(
         conversation_id=conversation.id,

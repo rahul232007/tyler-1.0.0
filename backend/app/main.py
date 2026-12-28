@@ -4,29 +4,30 @@ Production-hardened, structured logging, rate limiting, error handling,
 tool registry initialization, and comprehensive router configuration.
 """
 
+import asyncio
+import ctypes
+import logging
+import sys
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
+from sqlalchemy import text
+from sqlalchemy.exc import SQLAlchemyError
 from starlette.middleware.base import BaseHTTPMiddleware
 
-from app.api.v1 import auth, chat, conversations, documents, learning, memories, voice
+from app.api.v1 import auth, chat, conversations, devices, documents, learning, memories, sync, voice
 from app.core.config import get_settings
 from app.core.errors import register_error_handlers
 from app.core.logging_config import configure_logging, new_request_id
 from app.core.rate_limit import RateLimitMiddleware
+from app.db.session import engine
 from app.tools.tools import register_stateless_tools
 
 settings = get_settings()
 
 # Initialize structured logging
 configure_logging(level=settings.log_level)
-
-
-import asyncio
-import ctypes
-import logging
-import sys
 
 logger = logging.getLogger(__name__)
 
@@ -66,9 +67,16 @@ async def _background_warmup():
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """Lifespan context manager for startup and shutdown events."""
+    settings.validate_runtime_secrets()
     register_stateless_tools()
-    asyncio.create_task(_background_warmup())
-    yield
+    warmup_task = asyncio.create_task(_background_warmup())
+    try:
+        yield
+    finally:
+        if not warmup_task.done():
+            warmup_task.cancel()
+            await asyncio.gather(warmup_task, return_exceptions=True)
+        await chat.drain_background_tasks()
 
 
 # ─────────────────────────────────────────────
@@ -107,13 +115,25 @@ app.add_middleware(RateLimitMiddleware, enabled=settings.rate_limit_enabled)
 # ─────────────────────────────────────────────
 # Middleware 3: CORS
 # ─────────────────────────────────────────────
+_cors_origins = [
+    origin.strip()
+    for origin in (settings.cors_origins or "").split(",")
+    if origin.strip()
+]
+for _default_origin in (
+    settings.frontend_url,
+    "http://localhost:5173",
+    "http://127.0.0.1:5173",
+    "http://tauri.localhost",
+    "https://tauri.localhost",
+    "tauri://localhost",
+):
+    if _default_origin and _default_origin not in _cors_origins:
+        _cors_origins.append(_default_origin)
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[
-        settings.frontend_url,
-        "http://localhost:5173",
-        "http://127.0.0.1:5173",
-    ],
+    allow_origins=_cors_origins,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -136,6 +156,8 @@ app.include_router(memories.router, prefix="/api/v1")
 app.include_router(voice.router, prefix="/api/v1")
 app.include_router(learning.router, prefix="/api/v1")
 app.include_router(documents.router, prefix="/api/v1")
+app.include_router(devices.router, prefix="/api/v1")
+app.include_router(sync.router, prefix="/api/v1")
 
 
 # ─────────────────────────────────────────────
@@ -158,3 +180,15 @@ async def health():
         "app": settings.app_name,
         "version": settings.app_version,
     }
+
+
+@app.get("/ready", include_in_schema=False)
+async def readiness():
+    """Report ready only when the API can reach PostgreSQL."""
+    try:
+        async with engine.connect() as connection:
+            await connection.execute(text("SELECT 1"))
+    except SQLAlchemyError as exc:
+        logger.warning("Readiness check failed: PostgreSQL is unavailable (%s)", type(exc).__name__)
+        raise HTTPException(status_code=503, detail="Service is not ready.") from exc
+    return {"status": "ready"}

@@ -1,5 +1,6 @@
 """Integration tests for Authentication flow and User Isolation."""
 
+import asyncio
 from uuid import uuid4
 
 import pytest
@@ -105,3 +106,114 @@ async def test_user_isolation_memories(
     list_res = await client.get("/api/v1/memories/", headers=user2_headers)
     assert list_res.status_code == 200
     assert len(list_res.json()) == 0
+
+
+@pytest.mark.asyncio
+async def test_refresh_rotation_and_reuse_revokes_token_family(client: AsyncClient):
+    email = f"rotate_{uuid4().hex[:8]}@jarvis.ai"
+    password = "RotationPassword987!"
+    registered = await client.post(
+        "/api/v1/auth/register",
+        json={"email": email, "password": password},
+    )
+    assert registered.status_code == 201
+
+    login = await client.post(
+        "/api/v1/auth/login", json={"email": email, "password": password}
+    )
+    assert login.status_code == 200
+    first = login.json()
+
+    rotated = await client.post(
+        "/api/v1/auth/refresh", json={"refresh_token": first["refresh_token"]}
+    )
+    assert rotated.status_code == 200
+    second = rotated.json()
+    assert second["refresh_token"] != first["refresh_token"]
+    assert (
+        await client.get(
+            "/api/v1/auth/me",
+            headers={"Authorization": f"Bearer {second['access_token']}"},
+        )
+    ).status_code == 200
+
+    reused = await client.post(
+        "/api/v1/auth/refresh", json={"refresh_token": first["refresh_token"]}
+    )
+    assert reused.status_code == 401
+    family_revoked = await client.post(
+        "/api/v1/auth/refresh", json={"refresh_token": second["refresh_token"]}
+    )
+    assert family_revoked.status_code == 401
+
+
+@pytest.mark.asyncio
+async def test_concurrent_refresh_attempts_revoke_reused_family(
+    concurrent_client: AsyncClient,
+):
+    email = f"parallel_{uuid4().hex[:8]}@jarvis.ai"
+    password = "ConcurrentPassword987!"
+    assert (
+        await concurrent_client.post(
+            "/api/v1/auth/register",
+            json={"email": email, "password": password},
+        )
+    ).status_code == 201
+    login = await concurrent_client.post(
+        "/api/v1/auth/login", json={"email": email, "password": password}
+    )
+    refresh_token = login.json()["refresh_token"]
+
+    attempts = await asyncio.gather(
+        *[
+            concurrent_client.post(
+                "/api/v1/auth/refresh", json={"refresh_token": refresh_token}
+            )
+            for _ in range(2)
+        ]
+    )
+    assert sorted(response.status_code for response in attempts) == [200, 401]
+    new_token = next(
+        response.json()["refresh_token"]
+        for response in attempts
+        if response.status_code == 200
+    )
+    assert (
+        await concurrent_client.post(
+            "/api/v1/auth/refresh", json={"refresh_token": new_token}
+        )
+    ).status_code == 401
+
+
+@pytest.mark.asyncio
+async def test_parallel_authenticated_users_are_isolated(
+    concurrent_client: AsyncClient,
+):
+    credentials: list[dict[str, str]] = []
+    for index in range(2):
+        email = f"parallel_user_{index}_{uuid4().hex[:8]}@jarvis.ai"
+        password = "ParallelPassword987!"
+        registered = await concurrent_client.post(
+            "/api/v1/auth/register",
+            json={"email": email, "password": password},
+        )
+        assert registered.status_code == 201
+        login = await concurrent_client.post(
+            "/api/v1/auth/login", json={"email": email, "password": password}
+        )
+        credentials.append(
+            {"email": email, "token": login.json()["access_token"]}
+        )
+
+    responses = await asyncio.gather(
+        *[
+            concurrent_client.get(
+                "/api/v1/auth/me",
+                headers={"Authorization": f"Bearer {item['token']}"},
+            )
+            for item in credentials * 5
+        ]
+    )
+    assert all(response.status_code == 200 for response in responses)
+    for response, credential in zip(responses, credentials * 5, strict=True):
+        assert response.json()["email"] == credential["email"]

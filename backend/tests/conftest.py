@@ -44,7 +44,12 @@ def override_db_dependency(db_session):
     """Override FastAPI get_db_session dependency with the test session."""
 
     async def _get_test_db():
-        yield db_session
+        try:
+            yield db_session
+            await db_session.commit()
+        except Exception:
+            await db_session.rollback()
+            raise
 
     app.dependency_overrides[get_db_session] = _get_test_db
     yield
@@ -77,6 +82,40 @@ async def auth_headers(test_user: User) -> dict[str, str]:
 @pytest_asyncio.fixture
 async def client() -> AsyncGenerator[AsyncClient, None]:
     """Provide an async test client connected to the FastAPI app."""
-    transport = ASGITransport(app=app)
+    random_address = uuid4().int
+    client_ip = f"198.18.{(random_address >> 8) & 255}.{random_address & 255}"
+    transport = ASGITransport(
+        app=app, client=(client_ip, 10_000 + uuid4().int % 50_000)
+    )
     async with AsyncClient(transport=transport, base_url="http://testserver") as ac:
         yield ac
+
+
+@pytest_asyncio.fixture
+async def concurrent_client() -> AsyncGenerator[AsyncClient, None]:
+    """Use a distinct database session per request for concurrency tests."""
+
+    async def _get_independent_session():
+        async with TestAsyncSessionLocal() as session:
+            try:
+                yield session
+                await session.commit()
+            except Exception:
+                await session.rollback()
+                raise
+
+    app.dependency_overrides[get_db_session] = _get_independent_session
+    random_address = uuid4().int
+    client_ip = f"198.18.{(random_address >> 8) & 255}.{random_address & 255}"
+    transport = ASGITransport(
+        app=app, client=(client_ip, 10_000 + uuid4().int % 50_000)
+    )
+    async with AsyncClient(transport=transport, base_url="http://testserver") as ac:
+        yield ac
+    app.dependency_overrides.pop(get_db_session, None)
+
+
+@pytest.fixture
+def background_session_factory():
+    """Provide NullPool sessions to isolated background persistence tests."""
+    return TestAsyncSessionLocal

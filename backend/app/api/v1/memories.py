@@ -26,6 +26,7 @@ from app.services.memory_service import (
     get_relevant_memories,
     store_extracted_memories,
 )
+from app.services.sync import record_sync_event
 
 router = APIRouter(prefix="/memories", tags=["Personal Memory"])
 
@@ -259,6 +260,7 @@ async def delete_memory(
 ) -> Response:
     """Delete one user-owned memory."""
     memory = await get_owned_memory(memory_id, current_user.id, session)
+    record_sync_event(session, current_user.id, "memory", memory.id, "delete")
     await session.delete(memory)
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
@@ -278,4 +280,5 @@ async def clear_memories(
     result = await session.execute(
         delete(PersonalMemory).where(PersonalMemory.user_id == current_user.id)
     )
+    record_sync_event(session, current_user.id, "memory", None, "clear_all")
     return ClearMemoryResponse(deleted_count=result.rowcount or 0)

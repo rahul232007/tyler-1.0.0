@@ -9,6 +9,7 @@ Clean abstraction over duckduckgo_search with:
 
 from __future__ import annotations
 
+import asyncio
 import logging
 
 from app.core.config import get_settings
@@ -31,19 +32,35 @@ class SearchResult:
         return {"title": self.title, "url": self.url, "snippet": self.snippet}
 
 
+def _sync_ddgs_search(query: str, limit: int, region: str) -> list[SearchResult]:
+    from duckduckgo_search import DDGS
+
+    results: list[SearchResult] = []
+    with DDGS(timeout=10) as ddgs:
+        for item in ddgs.text(
+            query.strip(),
+            region=region,
+            safesearch="moderate",
+            max_results=limit,
+        ):
+            if not isinstance(item, dict):
+                continue
+            title = str(item.get("title", "")).strip()
+            url = str(item.get("href", item.get("url", ""))).strip()
+            snippet = str(item.get("body", item.get("snippet", ""))).strip()
+            if url:
+                results.append(SearchResult(title=title, url=url, snippet=snippet))
+    return results
+
+
 async def web_search(
     query: str,
     max_results: int | None = None,
     region: str = "in-en",  # India English
 ) -> list[SearchResult]:
     """
-    Search the web using DuckDuckGo and return structured results.
+    Search the web using DuckDuckGo in a worker thread without blocking the event loop.
     Returns empty list on any failure — never raises to caller.
-
-    Args:
-        query: Search query string
-        max_results: Maximum number of results (default from settings)
-        region: DuckDuckGo region code
     """
     if not settings.web_search_enabled:
         logger.info("Web search is disabled (WEB_SEARCH_ENABLED=false).")
@@ -56,23 +73,10 @@ async def web_search(
     logger.info("Web search | query_len=%d | max_results=%d", len(query), limit)
 
     try:
-        from duckduckgo_search import DDGS
-
-        results: list[SearchResult] = []
-        with DDGS(timeout=10) as ddgs:
-            for item in ddgs.text(
-                query.strip(),
-                region=region,
-                safesearch="moderate",
-                max_results=limit,
-            ):
-                if not isinstance(item, dict):
-                    continue
-                title = str(item.get("title", "")).strip()
-                url = str(item.get("href", item.get("url", ""))).strip()
-                snippet = str(item.get("body", item.get("snippet", ""))).strip()
-                if url:
-                    results.append(SearchResult(title=title, url=url, snippet=snippet))
+        results = await asyncio.wait_for(
+            asyncio.to_thread(_sync_ddgs_search, query, limit, region),
+            timeout=12.0,
+        )
         logger.info("Web search returned %d result(s).", len(results))
         return results
 

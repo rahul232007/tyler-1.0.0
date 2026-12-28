@@ -13,6 +13,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 WORKDIR /app
 
+ENV HF_HOME=/opt/huggingface \
+    HF_HUB_DISABLE_TELEMETRY=1 \
+    PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1
+
 # Install Python dependencies
 COPY backend/requirements.txt /app/requirements.txt
 RUN pip install --no-cache-dir --upgrade pip && \
@@ -23,11 +28,15 @@ RUN python -c "from faster_whisper import WhisperModel; WhisperModel('tiny', dev
 
 # Copy application source
 COPY backend/ /app/
+COPY deploy/secrets-entrypoint.sh /usr/local/bin/tyler-secrets-entrypoint
 
 # Create non-privileged user for security
 RUN useradd -m -u 1000 jarvis && \
-    chown -R jarvis:jarvis /app
+    chown -R jarvis:jarvis /app /opt/huggingface && \
+    chmod 0555 /usr/local/bin/tyler-secrets-entrypoint
 USER jarvis
+
+ENTRYPOINT ["/usr/local/bin/tyler-secrets-entrypoint"]
 
 EXPOSE 8000
 

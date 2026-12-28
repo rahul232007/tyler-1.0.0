@@ -303,44 +303,18 @@ async def store_extracted_memories(
     candidates: list[dict[str, Any]],
 ) -> int:
     """
-    Store extracted memory candidates, preventing duplicates.
-    Returns the number of memories actually stored.
+    Atomically upsert extracted memory candidates using PostgreSQL ON CONFLICT
+    to prevent duplicate-key races across concurrent devices/requests.
+    Returns the number of memories inserted or upgraded.
     """
+    import uuid
+    from sqlalchemy import func
+    from sqlalchemy.dialects.postgresql import insert as pg_insert
+
     stored = 0
     for candidate in candidates:
-        # Check for existing memory with same category+key
-        existing = await session.scalar(
-            select(PersonalMemory).where(
-                PersonalMemory.user_id == user_id,
-                PersonalMemory.category == candidate["category"],
-                PersonalMemory.memory_key == candidate["memory_key"],
-            )
-        )
-        if existing:
-            # Update value and importance if significance has increased
-            if candidate.get("importance", 0.5) >= existing.importance:
-                is_sensitive = candidate.get("is_sensitive", False)
-                stored_value, encrypted_value = encode_memory_value(
-                    candidate["value"], is_sensitive
-                )
-                existing.value = stored_value
-                existing.encrypted_value = encrypted_value
-                existing.is_sensitive = is_sensitive
-                existing.embedding = (
-                    None
-                    if is_sensitive
-                    else {
-                        "vector": compute_embedding(
-                            f"{candidate['memory_key']} {json.dumps(candidate['value'])}"
-                        ),
-                        "model": "tfidf",
-                    }
-                )
-                existing.importance = candidate.get("importance", 0.5)
-                await session.flush()
-            continue
-
-        is_sensitive = candidate.get("is_sensitive", False)
+        is_sensitive = bool(candidate.get("is_sensitive", False))
+        importance = float(candidate.get("importance", 0.5))
         stored_value, encrypted_value = encode_memory_value(
             candidate["value"], is_sensitive
         )
@@ -349,6 +323,58 @@ async def store_extracted_memories(
             mem_text = f"{candidate['memory_key']} {json.dumps(candidate['value'])}"
             embedding = {"vector": compute_embedding(mem_text), "model": "tfidf"}
 
+        bind = session.get_bind() if hasattr(session, "get_bind") else None
+        dialect_name = bind.dialect.name if bind is not None else "postgresql"
+
+        if dialect_name == "postgresql":
+            stmt = pg_insert(PersonalMemory).values(
+                id=uuid.uuid4(),
+                user_id=user_id,
+                category=candidate["category"],
+                memory_key=candidate["memory_key"],
+                value=stored_value,
+                is_sensitive=is_sensitive,
+                source=candidate.get("source", "auto_extraction"),
+                importance=importance,
+                encrypted_value=encrypted_value,
+                embedding=embedding,
+            )
+            stmt = stmt.on_conflict_do_update(
+                constraint="uq_personal_memories_key",
+                set_={
+                    "value": stmt.excluded.value,
+                    "encrypted_value": stmt.excluded.encrypted_value,
+                    "is_sensitive": stmt.excluded.is_sensitive,
+                    "embedding": stmt.excluded.embedding,
+                    "importance": stmt.excluded.importance,
+                    "updated_at": func.now(),
+                },
+                where=PersonalMemory.importance <= stmt.excluded.importance,
+            )
+            res = await session.execute(stmt)
+            await session.flush()
+            if res.rowcount:
+                stored += 1
+            continue
+
+        existing = await session.scalar(
+            select(PersonalMemory).where(
+                PersonalMemory.user_id == user_id,
+                PersonalMemory.category == candidate["category"],
+                PersonalMemory.memory_key == candidate["memory_key"],
+            )
+        )
+        if existing:
+            if importance >= existing.importance:
+                existing.value = stored_value
+                existing.encrypted_value = encrypted_value
+                existing.is_sensitive = is_sensitive
+                existing.embedding = embedding
+                existing.importance = importance
+                await session.flush()
+                stored += 1
+            continue
+
         mem = PersonalMemory(
             user_id=user_id,
             category=candidate["category"],
@@ -356,7 +382,7 @@ async def store_extracted_memories(
             value=stored_value,
             is_sensitive=is_sensitive,
             source=candidate.get("source", "auto_extraction"),
-            importance=candidate.get("importance", 0.5),
+            importance=importance,
             encrypted_value=encrypted_value,
             embedding=embedding,
         )

@@ -30,15 +30,18 @@ logger = logging.getLogger(__name__)
 SUPPORTED_AUDIO_TYPES = frozenset(
     {
         "audio/wav",
+        "audio/wave",
         "audio/x-wav",
         "audio/mpeg",
         "audio/mp3",
         "audio/mp4",
+        "audio/m4a",
+        "audio/x-m4a",
         "audio/webm",
         "audio/ogg",
+        "audio/opus",
         "audio/flac",
         "audio/aac",
-        "audio/x-m4a",
         "application/octet-stream",  # browser fallback
     }
 )
@@ -279,8 +282,11 @@ class LocalSpeechToText:
 
 
 def validate_audio_content_type(content_type: str | None) -> None:
-    """Raise ValueError if the MIME type is not an accepted audio type."""
-    if content_type and content_type not in SUPPORTED_AUDIO_TYPES:
+    """Raise ValueError if the base MIME type is not an accepted audio type."""
+    if not content_type:
+        return
+    base_type = content_type.split(";", 1)[0].strip().lower()
+    if base_type and base_type not in SUPPORTED_AUDIO_TYPES:
         raise ValueError(
             f"Unsupported audio type '{content_type}'. "
             f"Accepted: {', '.join(sorted(SUPPORTED_AUDIO_TYPES))}"
