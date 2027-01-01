@@ -210,7 +210,7 @@ async def extract_memories_from_conversation(
             return []
         candidates = json.loads(match.group())
         return _validate_memory_candidates(candidates)
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001
         logger.warning("Memory extraction failed: %s", type(exc).__name__)
         return []
 
@@ -272,6 +272,10 @@ async def get_relevant_memories(
     Fetch memories semantically similar to query_text.
     Uses TF embedding comparison on memory_key + stringified value.
     """
+    from sqlalchemy import text as sql_text
+
+    from app.services.embedding_service import dense_embedding_service
+
     stmt = select(PersonalMemory).where(PersonalMemory.user_id == user_id)
     if not include_sensitive:
         stmt = stmt.where(PersonalMemory.is_sensitive.is_(False))
@@ -282,6 +286,42 @@ async def get_relevant_memories(
         return []
 
     query_emb = compute_embedding(query_text)
+    dense_query = await dense_embedding_service.embed_one(query_text, query=True)
+    dense_scores: dict = {}
+    dense_available = await session.scalar(
+        sql_text(
+            "SELECT EXISTS ("
+            "SELECT 1 FROM information_schema.columns "
+            "WHERE table_name='personal_memories' "
+            "AND column_name='dense_embedding')"
+        )
+    )
+    if dense_available and dense_query:
+        try:
+            dense_rows = (
+                await session.execute(
+                    sql_text(
+                        "SELECT id "
+                        "FROM personal_memories "
+                        "WHERE user_id = :user_id "
+                        "AND dense_embedding IS NOT NULL "
+                        "ORDER BY dense_embedding <=> CAST(:vector AS vector) "
+                        "LIMIT :fetch_limit"
+                    ),
+                    {
+                        "user_id": user_id,
+                        "vector": str(dense_query),
+                        "fetch_limit": max(20, limit * 4),
+                    },
+                )
+            ).all()
+            for rank, row in enumerate(dense_rows):
+                dense_scores[row.id] = 1.0 - (rank / max(len(dense_rows), 1))
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "Dense memory retrieval unavailable; using TF fallback: %s",
+                type(exc).__name__,
+            )
 
     scored: list[tuple[float, PersonalMemory]] = []
     for mem in all_memories:
@@ -290,7 +330,8 @@ async def get_relevant_memories(
             mem_emb = mem.embedding.get("vector", [])
         else:
             mem_emb = compute_embedding(mem_text)
-        sim = _cosine_similarity(query_emb, mem_emb)
+        tf_score = _cosine_similarity(query_emb, mem_emb)
+        sim = tf_score * 0.45 + dense_scores.get(mem.id, 0.0) * 0.55
         scored.append((sim, mem))
 
     scored.sort(key=lambda x: x[0], reverse=True)
@@ -308,8 +349,12 @@ async def store_extracted_memories(
     Returns the number of memories inserted or upgraded.
     """
     import uuid
+
     from sqlalchemy import func
+    from sqlalchemy import text as sql_text
     from sqlalchemy.dialects.postgresql import insert as pg_insert
+
+    from app.services.embedding_service import dense_embedding_service
 
     stored = 0
     for candidate in candidates:
@@ -322,6 +367,12 @@ async def store_extracted_memories(
         if not is_sensitive:
             mem_text = f"{candidate['memory_key']} {json.dumps(candidate['value'])}"
             embedding = {"vector": compute_embedding(mem_text), "model": "tfidf"}
+        dense_embedding = None
+        if not is_sensitive:
+            dense_embedding = await dense_embedding_service.embed_one(
+                f"{candidate['memory_key']} {json.dumps(candidate['value'])}",
+                query=False,
+            )
 
         bind = session.get_bind() if hasattr(session, "get_bind") else None
         dialect_name = bind.dialect.name if bind is not None else "postgresql"
@@ -353,6 +404,31 @@ async def store_extracted_memories(
             )
             res = await session.execute(stmt)
             await session.flush()
+            if dense_embedding:
+                dense_available = await session.scalar(
+                    sql_text(
+                        "SELECT EXISTS ("
+                        "SELECT 1 FROM information_schema.columns "
+                        "WHERE table_name='personal_memories' "
+                        "AND column_name='dense_embedding')"
+                    )
+                )
+                if dense_available:
+                    await session.execute(
+                        sql_text(
+                            "UPDATE personal_memories "
+                            "SET dense_embedding = CAST(:vector AS vector) "
+                            "WHERE user_id = :user_id "
+                            "AND category = :category "
+                            "AND memory_key = :memory_key"
+                        ),
+                        {
+                            "vector": str(dense_embedding),
+                            "user_id": user_id,
+                            "category": candidate["category"],
+                            "memory_key": candidate["memory_key"],
+                        },
+                    )
             if res.rowcount:
                 stored += 1
             continue

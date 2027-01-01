@@ -105,9 +105,15 @@ async def create_memory(
     )
 
     embedding = None
+    dense_embedding = None
     if not payload.is_sensitive:
         mem_text = f"{payload.memory_key} {json.dumps(payload.value)}"
         embedding = {"vector": compute_embedding(mem_text), "model": "tfidf"}
+        from app.services.embedding_service import dense_embedding_service
+        dense_embedding = await dense_embedding_service.embed_one(
+            mem_text,
+            query=False,
+        )
 
     memory = PersonalMemory(
         user_id=current_user.id,
@@ -122,6 +128,26 @@ async def create_memory(
     )
     session.add(memory)
     await session.flush()
+    if dense_embedding:
+        from sqlalchemy import text as sql_text
+
+        dense_available = await session.scalar(
+            sql_text(
+                "SELECT EXISTS ("
+                "SELECT 1 FROM information_schema.columns "
+                "WHERE table_name='personal_memories' "
+                "AND column_name='dense_embedding')"
+            )
+        )
+        if dense_available:
+            await session.execute(
+                sql_text(
+                    "UPDATE personal_memories "
+                    "SET dense_embedding = CAST(:vector AS vector) "
+                    "WHERE id = :memory_id"
+                ),
+                {"vector": str(dense_embedding), "memory_id": memory.id},
+            )
     await session.refresh(memory)
     return _memory_response(memory)
 
@@ -245,11 +271,37 @@ async def update_memory(
         new_value, new_is_sensitive
     )
     memory.embedding = None
+    dense_embedding = None
     if not new_is_sensitive:
         mem_text = f"{memory.memory_key} {json.dumps(new_value)}"
         memory.embedding = {"vector": compute_embedding(mem_text), "model": "tfidf"}
+        from app.services.embedding_service import dense_embedding_service
+        dense_embedding = await dense_embedding_service.embed_one(
+            mem_text,
+            query=False,
+        )
 
     await session.flush()
+    if dense_embedding:
+        from sqlalchemy import text as sql_text
+
+        dense_available = await session.scalar(
+            sql_text(
+                "SELECT EXISTS ("
+                "SELECT 1 FROM information_schema.columns "
+                "WHERE table_name='personal_memories' "
+                "AND column_name='dense_embedding')"
+            )
+        )
+        if dense_available:
+            await session.execute(
+                sql_text(
+                    "UPDATE personal_memories "
+                    "SET dense_embedding = CAST(:vector AS vector) "
+                    "WHERE id = :memory_id"
+                ),
+                {"vector": str(dense_embedding), "memory_id": memory.id},
+            )
     await session.refresh(memory)
     return _memory_response(memory)
 

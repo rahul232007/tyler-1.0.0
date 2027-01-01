@@ -15,7 +15,16 @@ import time
 from datetime import datetime, timezone
 from uuid import UUID
 
-from fastapi import APIRouter, File, Form, HTTPException, Request, Response, UploadFile, status
+from fastapi import (
+    APIRouter,
+    File,
+    Form,
+    HTTPException,
+    Request,
+    Response,
+    UploadFile,
+    status,
+)
 from fastapi.responses import StreamingResponse
 from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError
@@ -26,6 +35,11 @@ from app.core.config import get_settings
 from app.core.prompts import build_voice_system_prompt
 from app.db.session import AsyncSessionLocal
 from app.models import Conversation, Message
+from app.services.document_service import (
+    build_rag_context,
+    check_rag_citations,
+    search_persisted_document_chunks,
+)
 from app.services.llm import LLMCallContext, TaskType, get_llm_service
 from app.services.memory_service import get_relevant_memories
 from app.services.stt import (
@@ -266,6 +280,8 @@ async def voice_chat(
     conversation_id: str | None = Form(default=None),
     language: str = Form("auto"),
     idempotency_key: str | None = Form(default=None),
+    rag_enabled: bool = Form(default=False),
+    document_id: UUID | None = Form(default=None),
 ) -> dict[str, object]:
     """
     Authenticated voice pipeline:
@@ -379,6 +395,29 @@ async def voice_chat(
         user_name=current_user.display_name,
         top_memories=relevant_memories,
     )
+    rag_sources: list[dict[str, str | int | float]] = []
+    rag_requested = rag_enabled or document_id is not None
+    if rag_requested:
+        rag_chunks = await search_persisted_document_chunks(
+            session,
+            user_id=current_user.id,
+            query=transcription,
+            document_id=document_id,
+            limit=2,
+        )
+        if rag_chunks:
+            rag_context, rag_sources = build_rag_context(rag_chunks, max_chars=900)
+            system_prompt += (
+                rag_context
+                + " Use relevant document evidence in the spoken answer. "
+                "Do not claim facts unsupported by this context."
+            )
+        else:
+            system_prompt += (
+                " No relevant uploaded-document passages were found. Do not imply "
+                "that an answer is supported by uploaded documents. If you answer "
+                "from general knowledge, say that no relevant document source was found."
+            )
 
     session.add(
         Message(
@@ -471,6 +510,14 @@ async def voice_chat(
         "conversation_id": conv_id,
         "provider": provider,
         "model": model_name,
+        "rag_chunks": len(rag_sources),
+        "rag_sources": rag_sources,
+        "rag_status": (
+            "sources_found"
+            if rag_sources
+            else ("no_relevant_sources" if rag_requested else "disabled")
+        ),
+        "citation_validation": check_rag_citations(response_text, rag_sources),
         "tts_error": tts_error if settings.debug else None,
         "latency": {
             "total_ms": total_latency_ms,
@@ -490,6 +537,8 @@ async def voice_stream(
     conversation_id: str | None = Form(default=None),
     language: str = Form("auto"),
     idempotency_key: str | None = Form(default=None),
+    rag_enabled: bool = Form(default=False),
+    document_id: UUID | None = Form(default=None),
 ) -> StreamingResponse:
     """
     Sentence-level streaming voice pipeline:
@@ -600,6 +649,29 @@ async def voice_stream(
         user_name=current_user.display_name,
         top_memories=relevant_memories,
     )
+    rag_sources: list[dict[str, str | int | float]] = []
+    rag_requested = rag_enabled or document_id is not None
+    if rag_requested:
+        rag_chunks = await search_persisted_document_chunks(
+            session,
+            user_id=current_user.id,
+            query=transcription,
+            document_id=document_id,
+            limit=2,
+        )
+        if rag_chunks:
+            rag_context, rag_sources = build_rag_context(rag_chunks, max_chars=900)
+            system_prompt += (
+                rag_context
+                + " Use relevant document evidence in the spoken answer. "
+                "Do not claim facts unsupported by this context."
+            )
+        else:
+            system_prompt += (
+                " No relevant uploaded-document passages were found. Do not imply "
+                "that an answer is supported by uploaded documents. If you answer "
+                "from general knowledge, say that no relevant document source was found."
+            )
     conv_id = conversation.id
     session.add(
         Message(
@@ -624,10 +696,17 @@ async def voice_stream(
                     "language": detected_lang,
                     "conversation_id": str(conv_id),
                     "stt_ms": round((t_stt_end - t0_stt) * 1000, 1),
+                    "rag_status": (
+                        "sources_found"
+                        if rag_sources
+                        else ("no_relevant_sources" if rag_requested else "disabled")
+                    ),
                 }
             )
             + "\n\n"
         )
+        if rag_sources:
+            yield f"data: {json.dumps({'type': 'sources', 'sources': rag_sources})}\n\n"
 
         llm = get_llm_service()
         llm_ctx = LLMCallContext()
@@ -735,6 +814,14 @@ async def voice_stream(
                         "llm_ms": llm_ms,
                         "ttft_ms": ttft_ms,
                         "sentences": sentence_idx,
+                        "rag_chunks": len(rag_sources),
+                        "rag_sources": rag_sources,
+                        "rag_status": (
+                            "sources_found"
+                            if rag_sources
+                            else ("no_relevant_sources" if rag_requested else "disabled")
+                        ),
+                        "citation_validation": check_rag_citations(full_text, rag_sources),
                     }
                 )
                 + "\n\n"
@@ -768,6 +855,8 @@ async def voice_stream(
             "Connection": "keep-alive",
             "X-Accel-Buffering": "no",
             "X-Conversation-Id": str(conv_id),
-            "Access-Control-Expose-Headers": "X-Conversation-Id",
+            "X-RAG-Chunks": str(len(rag_sources)),
+            "X-RAG-Status": "sources_found" if rag_sources else ("no_relevant_sources" if rag_requested else "disabled"),
+            "Access-Control-Expose-Headers": "X-Conversation-Id, X-RAG-Chunks, X-RAG-Status",
         },
     )

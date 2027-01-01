@@ -53,6 +53,15 @@ async def test_full_auth_lifecycle(client: AsyncClient):
     assert patch_res.json()["display_name"] == "Updated Name"
     assert patch_res.json()["preferences"]["language"] == "tamil"
 
+    invalid_preferences = await client.patch(
+        "/api/v1/auth/me",
+        headers=headers,
+        json={"preferences": {"language": "Klingon"}},
+    )
+    assert invalid_preferences.status_code == 422
+    current_user = await client.get("/api/v1/auth/me", headers=headers)
+    assert current_user.json()["preferences"]["language"] == "tamil"
+
     # 5. Logout
     logout_res = await client.post("/api/v1/auth/logout", headers=headers)
     assert logout_res.status_code == 200

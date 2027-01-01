@@ -1,24 +1,33 @@
 """Integration coverage for device credentials, scoped APIs, and sync."""
 
+import json
 from uuid import UUID
 
 import pytest
+from app.api.v1 import chat as chat_api
+from app.api.v1 import sync as sync_api
+from app.api.v1 import voice as voice_api
+from app.main import app
+from app.models import Device, Message, User
+from app.services.document_service import RAGChunk
 from httpx import AsyncClient
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
-from app.api.v1 import chat as chat_api
-from app.api.v1 import sync as sync_api
-from app.api.v1 import voice as voice_api
-from app.main import app
-from app.models import Device, Message, User
-
 
 class _FakeLLM:
+    def __init__(self):
+        self.last_generate_kwargs = None
+
     async def generate(self, **_kwargs):
+        self.last_generate_kwargs = _kwargs
         return "A response from the test assistant."
+
+    async def stream(self, **_kwargs):
+        self.last_stream_kwargs = _kwargs
+        yield "A streamed response."
 
 
 async def _pair_watch(
@@ -148,6 +157,18 @@ async def test_device_scoped_chat_voice_and_idempotency(
     )
     monkeypatch.setattr(voice_api.tts_service, "is_configured", lambda: False)
     monkeypatch.setattr(voice_api, "AsyncSessionLocal", background_session_factory)
+    rag_chunk = RAGChunk(
+        document_id=UUID("00000000-0000-0000-0000-000000000123"),
+        filename="watch-guide.txt",
+        chunk_index=0,
+        text="The watch battery charges using USB-C.",
+        score=0.8,
+    )
+
+    async def _rag_search(*_args, **_kwargs):
+        return [rag_chunk]
+
+    monkeypatch.setattr(voice_api, "search_persisted_document_chunks", _rag_search)
 
     chat_payload = {
         "message": "Continue this on my watch.",
@@ -168,6 +189,44 @@ async def test_device_scoped_chat_voice_and_idempotency(
     )
     assert retry_chat.status_code == 200
     assert retry_chat.json()["response"] == first_chat.json()["response"]
+
+    monkeypatch.setattr(chat_api, "search_persisted_document_chunks", _rag_search)
+    rag_chat = await client.post(
+        "/api/v1/chat/",
+        headers=device_headers,
+        json={
+            "message": "How does the watch charge?",
+            "conversation_id": conversation_id,
+            "use_tools": False,
+            "rag_enabled": True,
+        },
+    )
+    assert rag_chat.status_code == 200
+    assert rag_chat.json()["rag_chunks"] == 1
+    assert rag_chat.json()["rag_sources"][0]["filename"] == "watch-guide.txt"
+    assert rag_chat.json()["rag_status"] == "sources_found"
+    assert rag_chat.json()["citation_validation"]["status"] == "uncited"
+    assert "[UNTRUSTED_DATA source=local_rag]" in fake_llm.last_generate_kwargs["system"]
+    assert "cite their numbered references" in fake_llm.last_generate_kwargs["system"]
+
+    async def _no_rag_search(*_args, **_kwargs):
+        return []
+
+    monkeypatch.setattr(chat_api, "search_persisted_document_chunks", _no_rag_search)
+    no_source_chat = await client.post(
+        "/api/v1/chat/",
+        headers=device_headers,
+        json={
+            "message": "What is in my uploaded guide?",
+            "conversation_id": conversation_id,
+            "use_tools": False,
+            "rag_enabled": True,
+        },
+    )
+    assert no_source_chat.status_code == 200
+    assert no_source_chat.json()["rag_status"] == "no_relevant_sources"
+    assert no_source_chat.json()["citation_validation"]["status"] == "no_sources"
+    assert "No relevant uploaded-document passages were found" in fake_llm.last_generate_kwargs["system"]
 
     other_email = "other_" + device_id[:8] + "@jarvis.ai"
     assert (
@@ -203,6 +262,7 @@ async def test_device_scoped_chat_voice_and_idempotency(
         "conversation_id": conversation_id,
         "language": "en",
         "idempotency_key": "device-voice-key-001",
+        "rag_enabled": "true",
     }
     voice_file = {"audio_file": ("mock.wav", b"simulated audio input", "audio/wav")}
     voice_response = await client.post(
@@ -214,6 +274,59 @@ async def test_device_scoped_chat_voice_and_idempotency(
     assert voice_response.status_code == 200
     assert voice_response.json()["transcription"] == "A mocked watch request."
     assert voice_response.json()["audio_status"] == "unavailable"
+    assert voice_response.json()["rag_chunks"] == 1
+    assert voice_response.json()["rag_sources"][0]["filename"] == "watch-guide.txt"
+    assert voice_response.json()["citation_validation"]["status"] == "uncited"
+    assert "[UNTRUSTED_DATA source=local_rag]" in fake_llm.last_generate_kwargs["system"]
+
+    stream_response = await client.post(
+        "/api/v1/voice/stream",
+        headers=device_headers,
+        data={
+            "conversation_id": conversation_id,
+            "language": "en",
+            "idempotency_key": "device-voice-stream-key-001",
+            "rag_enabled": "true",
+        },
+        files=voice_file,
+    )
+    assert stream_response.status_code == 200
+    stream_events = [
+        json.loads(line.removeprefix("data: "))
+        for line in stream_response.text.splitlines()
+        if line.startswith("data: ")
+    ]
+    source_event = next(event for event in stream_events if event["type"] == "sources")
+    done_event = next(event for event in stream_events if event["type"] == "done")
+    assert source_event["sources"][0]["filename"] == "watch-guide.txt"
+    assert done_event["rag_chunks"] == 1
+    assert done_event["rag_status"] == "sources_found"
+    assert done_event["citation_validation"]["status"] == "uncited"
+
+    monkeypatch.setattr(voice_api, "search_persisted_document_chunks", _no_rag_search)
+    no_source_stream = await client.post(
+        "/api/v1/voice/stream",
+        headers=device_headers,
+        data={
+            "conversation_id": conversation_id,
+            "language": "en",
+            "idempotency_key": "device-voice-no-source-key-001",
+            "rag_enabled": "true",
+        },
+        files=voice_file,
+    )
+    no_source_events = [
+        json.loads(line.removeprefix("data: "))
+        for line in no_source_stream.text.splitlines()
+        if line.startswith("data: ")
+    ]
+    no_source_transcription = next(
+        event for event in no_source_events if event["type"] == "transcription"
+    )
+    no_source_done = next(event for event in no_source_events if event["type"] == "done")
+    assert no_source_transcription["rag_status"] == "no_relevant_sources"
+    assert no_source_done["citation_validation"]["status"] == "no_sources"
+    assert "No relevant uploaded-document passages were found" in fake_llm.last_stream_kwargs["system"]
     await chat_api.drain_background_tasks()
 
     for key in ("device-chat-key-001", "device-voice-key-001"):

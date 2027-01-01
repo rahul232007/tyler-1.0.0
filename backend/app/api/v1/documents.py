@@ -22,7 +22,8 @@ from app.schemas.document import (
 )
 from app.services.document_service import (
     extract_text_from_bytes,
-    rank_document_chunks,
+    index_document_rag_chunks,
+    search_persisted_document_chunks,
     validate_document,
 )
 
@@ -76,6 +77,13 @@ async def upload_document(
     )
     session.add(doc)
     await session.flush()
+    await index_document_rag_chunks(
+        session,
+        document=doc,
+        user_id=current_user.id,
+        text=extracted_text,
+        chunk_chars=650,
+    )
     await session.refresh(doc)
     return doc
 
@@ -107,21 +115,10 @@ async def search_documents(
     session: DatabaseSession = None,
 ) -> dict:
     """Fast local RAG search across the user's uploaded documents."""
-    docs = list(
-        await session.scalars(
-            select(Document)
-            .where(Document.user_id == current_user.id)
-            .order_by(Document.created_at.desc())
-            .limit(25)
-        )
-    )
-    chunks = rank_document_chunks(
-        q,
-        [
-            (doc.id, doc.filename, doc.extracted_text or "")
-            for doc in docs
-            if doc.extracted_text
-        ],
+    chunks = await search_persisted_document_chunks(
+        session,
+        user_id=current_user.id,
+        query=q,
         limit=limit,
     )
     return {
@@ -138,6 +135,34 @@ async def search_documents(
             for chunk in chunks
         ],
     }
+
+
+@router.post("/{document_id}/reindex")
+async def reindex_document(
+    document_id: UUID,
+    current_user: CurrentUser,
+    session: DatabaseSession,
+) -> dict:
+    """Rebuild TF and dense chunks for an existing owned document."""
+    doc = await session.scalar(
+        select(Document).where(
+            Document.id == document_id,
+            Document.user_id == current_user.id,
+        )
+    )
+    if doc is None:
+        raise HTTPException(status_code=404, detail="Document not found.")
+    if not doc.extracted_text:
+        raise HTTPException(status_code=422, detail="Document has no extracted text.")
+    count = await index_document_rag_chunks(
+        session,
+        document=doc,
+        user_id=current_user.id,
+        text=doc.extracted_text,
+        chunk_chars=650,
+    )
+    await session.commit()
+    return {"document_id": str(doc.id), "chunks": count, "reindexed": True}
 
 
 @router.get("/{document_id}", response_model=DocumentDetailRead)

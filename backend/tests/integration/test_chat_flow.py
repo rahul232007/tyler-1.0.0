@@ -1,9 +1,13 @@
 """Integration tests for Conversations, Messages, Search, Export, and Documents."""
 
 import io
+from uuid import UUID
 
 import pytest
+from app.models import DocumentRAGChunk
+from docx import Document as WordDocument
 from httpx import AsyncClient
+from sqlalchemy import select
 
 
 @pytest.mark.asyncio
@@ -66,7 +70,9 @@ async def test_conversation_crud_and_search_export(
 
 @pytest.mark.asyncio
 async def test_document_upload_and_extraction(
-    client: AsyncClient, auth_headers: dict[str, str]
+    client: AsyncClient,
+    auth_headers: dict[str, str],
+    db_session,
 ):
     # Upload text document
     file_bytes = (
@@ -93,7 +99,49 @@ async def test_document_upload_and_extraction(
     assert get_res.status_code == 200
     assert get_res.json()["extracted_text"] == file_bytes.decode()
 
+    chunks = list(
+        await db_session.scalars(
+            select(DocumentRAGChunk).where(
+                DocumentRAGChunk.document_id == UUID(doc_id)
+            )
+        )
+    )
+    assert chunks
+    assert all(chunk.text for chunk in chunks)
+
+    search_res = await client.get(
+        "/api/v1/documents/search",
+        headers=auth_headers,
+        params={"q": "JARVIS Python tutor", "limit": 3},
+    )
+    assert search_res.status_code == 200
+    assert search_res.json()["count"] >= 1
+
     # Delete document
     del_res = await client.delete(f"/api/v1/documents/{doc_id}", headers=auth_headers)
     assert del_res.status_code == 200
     assert del_res.json()["deleted"] is True
+
+    word_document = WordDocument()
+    word_document.add_paragraph("The TYLER watch charges with USB-C.")
+    docx_buffer = io.BytesIO()
+    word_document.save(docx_buffer)
+    docx_res = await client.post(
+        "/api/v1/documents/upload",
+        headers=auth_headers,
+        files={
+            "file": (
+                "watch-guide.docx",
+                docx_buffer.getvalue(),
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            )
+        },
+    )
+    assert docx_res.status_code == 201
+    assert "USB-C" in docx_res.json()["extracted_text"]
+    assert docx_res.json()["filename"] == "watch-guide.docx"
+    assert (
+        await client.delete(
+            f"/api/v1/documents/{docx_res.json()['id']}", headers=auth_headers
+        )
+    ).status_code == 200

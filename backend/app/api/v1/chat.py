@@ -27,10 +27,14 @@ from sqlalchemy.exc import IntegrityError
 
 from app.api.dependencies import CurrentUserOrDevice, DatabaseSession
 from app.core.config import get_settings
-from app.core.prompts import build_system_prompt, sanitize_untrusted_context
+from app.core.prompts import build_system_prompt
 from app.db.session import AsyncSessionLocal
-from app.models import Conversation, Document, LearningTopic, Message
-from app.services.document_service import rank_document_chunks
+from app.models import Conversation, LearningTopic, Message
+from app.services.document_service import (
+    build_rag_context,
+    check_rag_citations,
+    search_persisted_document_chunks,
+)
 from app.services.llm import LLMCallContext, get_llm_service
 from app.services.memory_service import (
     extract_memories_from_conversation,
@@ -87,6 +91,15 @@ class ChatResponse(BaseModel):
     tools_used: list[str] = Field(default_factory=list)
     iot_compact: bool = False
     rag_chunks: int = 0
+    rag_sources: list[dict[str, str | int | float]] = Field(default_factory=list)
+    rag_status: str = "disabled"
+    citation_validation: dict[str, str | list[str]] = Field(
+        default_factory=lambda: {
+            "status": "no_sources",
+            "invalid_references": [],
+            "scope": "reference_ids_only",
+        }
+    )
 
 
 # ─────────────────────────────────────────────
@@ -526,48 +539,22 @@ async def chat(
     # Step 2: Fast local RAG context injection (prompt-injection fenced)
     doc_context = ""
     rag_chunk_count = 0
-    if request.rag_enabled or request.document_id:
-        if request.document_id:
-            docs = list(
-                await session.scalars(
-                    select(Document).where(
-                        Document.id == request.document_id,
-                        Document.user_id == current_user.id,
-                    )
-                )
-            )
-        else:
-            docs = list(
-                await session.scalars(
-                    select(Document)
-                    .where(Document.user_id == current_user.id)
-                    .order_by(Document.created_at.desc())
-                    .limit(25)
-                )
-            )
-        rag_documents = [
-            (doc.id, doc.filename, doc.extracted_text or "")
-            for doc in docs
-            if doc.extracted_text
-        ]
+    rag_sources: list[dict[str, str | int | float]] = []
+    rag_requested = request.rag_enabled or request.document_id is not None
+    if rag_requested:
         rag_limit = 2 if is_iot else request.rag_limit
-        rag_chunks = rank_document_chunks(
-            user_msg,
-            rag_documents,
+        rag_chunks = await search_persisted_document_chunks(
+            session,
+            user_id=current_user.id,
+            query=user_msg,
+            document_id=request.document_id,
             limit=rag_limit,
-            chunk_chars=650 if is_iot else 900,
         )
         if rag_chunks:
             rag_chunk_count = len(rag_chunks)
-            rag_text = "\n\n".join(
-                f"[document:{chunk.filename} chunk:{chunk.chunk_index + 1} score:{chunk.score:.3f}] "
-                f"{chunk.text}"
-                for chunk in rag_chunks
-            )
-            doc_context = sanitize_untrusted_context(
-                "local_rag",
-                rag_text,
-                900 if is_iot else 3200,
+            doc_context, rag_sources = build_rag_context(
+                rag_chunks,
+                max_chars=900 if is_iot else 3200,
             )
 
     # Step 3: Semantic memory retrieval (if enabled in user preferences)
@@ -614,7 +601,17 @@ async def chat(
         is_online=True,
     )
     if doc_context:
-        system_prompt += doc_context
+        system_prompt += (
+            doc_context
+            + "\nWhen using facts from these documents, cite their numbered "
+            "references (for example [1]). Do not invent citations."
+        )
+    elif rag_requested:
+        system_prompt += (
+            "\nNo relevant uploaded-document passages were found. Do not imply "
+            "that an answer is supported by uploaded documents. If you answer "
+            "from general knowledge, say that no relevant document source was found."
+        )
     if tools_desc:
         system_prompt += f"\n\n{tools_desc}"
 
@@ -664,7 +661,9 @@ async def chat(
                 cancelled = False
 
                 if request.sse:
-                    yield f"data: {json.dumps({'type': 'meta', 'conversation_id': str(conv_id)})}\n\n"
+                    yield f"data: {json.dumps({'type': 'meta', 'conversation_id': str(conv_id), 'rag_status': 'sources_found' if rag_sources else ('no_relevant_sources' if rag_requested else 'disabled')})}\n\n"
+                    if rag_sources:
+                        yield f"data: {json.dumps({'type': 'sources', 'sources': rag_sources})}\n\n"
 
                 try:
                     async for token in _stream_chat_response(
@@ -689,7 +688,7 @@ async def chat(
                             yield token
 
                     if request.sse:
-                        yield f"data: {json.dumps({'type': 'done', 'conversation_id': str(conv_id), 'provider': llm_ctx.provider_used or 'unknown', 'model': llm_ctx.model_used, 'tools_used': tools_used, 'latency_ms': llm_ctx.latency_ms})}\n\n"
+                        yield f"data: {json.dumps({'type': 'done', 'conversation_id': str(conv_id), 'provider': llm_ctx.provider_used or 'unknown', 'model': llm_ctx.model_used, 'tools_used': tools_used, 'latency_ms': llm_ctx.latency_ms, 'rag_status': 'sources_found' if rag_sources else ('no_relevant_sources' if rag_requested else 'disabled'), 'citation_validation': check_rag_citations(''.join(tokens), rag_sources)})}\n\n"
                 except asyncio.CancelledError:
                     cancelled = True
                     logger.info("Client disconnected during chat stream for conv %s", conv_id)
@@ -729,7 +728,8 @@ async def chat(
                 "X-Conversation-Id": str(conv_id),
                 "X-IoT-Compact": "true" if is_iot else "false",
                 "X-RAG-Chunks": str(rag_chunk_count),
-                "Access-Control-Expose-Headers": "X-Conversation-Id, X-IoT-Compact, X-RAG-Chunks",
+                "X-RAG-Status": "sources_found" if rag_sources else ("no_relevant_sources" if rag_requested else "disabled"),
+                "Access-Control-Expose-Headers": "X-Conversation-Id, X-IoT-Compact, X-RAG-Chunks, X-RAG-Status",
             }
             media_type = "text/event-stream" if request.sse else "text/plain"
             return StreamingResponse(
@@ -799,6 +799,13 @@ async def chat(
             tools_used=tools_used,
             iot_compact=is_iot,
             rag_chunks=rag_chunk_count,
+            rag_sources=rag_sources,
+            rag_status=(
+                "sources_found"
+                if rag_sources
+                else ("no_relevant_sources" if rag_requested else "disabled")
+            ),
+            citation_validation=check_rag_citations(final_response, rag_sources),
         )
 
     except RuntimeError as e:

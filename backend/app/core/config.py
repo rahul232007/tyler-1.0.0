@@ -99,8 +99,20 @@ class Settings(BaseSettings):
     web_search_enabled: bool = Field(default=True, alias="WEB_SEARCH_ENABLED")
     web_search_max_results: int = Field(default=5, alias="WEB_SEARCH_MAX_RESULTS")
 
+    # --- Dense Embeddings ---
+    embedding_model: str = Field(
+        default="BAAI/bge-small-en-v1.5",
+        alias="EMBEDDING_MODEL",
+    )
+    embedding_device: str = Field(default="cpu", alias="EMBEDDING_DEVICE")
+    embedding_dimension: int = Field(
+        default=384, ge=384, le=4096, alias="EMBEDDING_DIMENSION"
+    )
+    embedding_enabled: bool = Field(default=True, alias="EMBEDDING_ENABLED")
+
     # --- Documents ---
     max_document_size_mb: int = Field(default=10, alias="MAX_DOCUMENT_SIZE_MB")
+    rag_min_score: float = Field(default=0.05, ge=0.0, le=1.0, alias="RAG_MIN_SCORE")
 
     # --- Rate Limiting ---
     rate_limit_enabled: bool = Field(default=True, alias="RATE_LIMIT_ENABLED")

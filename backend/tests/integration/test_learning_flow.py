@@ -130,6 +130,18 @@ async def test_practice_session_submission_and_weak_topics(
     assert res_data["score_percent"] == 50.0  # 1 out of 2 correct = 50%
     assert res_data["progress_updated"] is True
 
+    duplicate_submit = await client.post(
+        f"/api/v1/learning/practice/{session_id}/submit",
+        headers=auth_headers,
+        json={
+            "answers": [
+                {"question_index": 0, "answer": "A"},
+                {"question_index": 1, "answer": "A"},
+            ]
+        },
+    )
+    assert duplicate_submit.status_code == 409
+
     # Practice history
     history_res = await client.get(
         "/api/v1/learning/practice/history", headers=auth_headers

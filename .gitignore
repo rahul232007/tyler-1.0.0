@@ -45,6 +45,8 @@ npm-debug.log*
 
 # --- AI Models (store on D: drive separately) ---
 models/
+!backend/app/models/
+!backend/app/models/*.py
 *.gguf
 *.bin
 *.safetensors
